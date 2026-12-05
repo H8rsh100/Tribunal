@@ -62,3 +62,8 @@ data/raw/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local agent instructions and internal kickoff/roadmap notes
+AGENTS.md
+docs/KICKOFF_PHASE0.md
+docs/ROADMAP.md

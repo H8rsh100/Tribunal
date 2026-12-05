@@ -1,4 +1,4 @@
-"""Smoke tests verifying the Phase 0 typed package structure."""
+"""Smoke tests verifying the Tribunal package interfaces."""
 
 from __future__ import annotations
 

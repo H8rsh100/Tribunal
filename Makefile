@@ -16,9 +16,9 @@ test:
 	$(UV) run pytest --cov=tribunal --cov-report=term-missing
 
 bench:
-	@printf "Benchmark suite requires Phase 3 leakage detectors and injectors.\n" >&2
+	@printf "Benchmark runner is not available in this milestone.\n" >&2
 	@exit 1
 
 reproduce:
-	@printf "Reproduction pipeline requires Phase 8 audit artifacts.\n" >&2
+	@printf "Reproduction pipeline is not available in this milestone.\n" >&2
 	@exit 1
