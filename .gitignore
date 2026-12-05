@@ -66,4 +66,6 @@ Thumbs.db
 # Local agent instructions and internal kickoff/roadmap notes
 AGENTS.md
 docs/KICKOFF_PHASE0.md
+docs/KICKOFF_PHASE1.md
+docs/PHASE1_SPEC.md
 docs/ROADMAP.md
