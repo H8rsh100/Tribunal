@@ -32,3 +32,13 @@ both the original frozen result and the revised result must be reported.
 - Reason: Resolving contract ambiguities identified prior to implementation so every decision outcome is mutually exclusive, ordered, and unambiguous.
 - Dual-reporting plan: Not applicable; approved prior to implementing the verdict engine or freezing any analysis plan.
 - Approved by: repository owner (Contract Amendment 1)
+
+### DEV-002: R forecast::dm.test fixture unavailability
+
+- Date: 2026-12-09
+- Version / Tag: v0.1.0 (pre-gate-1)
+- Affected artifact: Diebold-Mariano reference validation in tests/test_tests_stat.py
+- Description: No R runtime or R `forecast` package is installed on the host or CI environment. The Diebold-Mariano HLN implementation is validated against hand-derived worked examples (`h=1` and `h=2`) and `statsmodels` OLS constant-only HAC covariance, rather than stored `R forecast::dm.test` outputs.
+- Reason: R runtime unavailable on host environment (`Rscript` not present).
+- Dual-reporting plan: Re-run and add `R forecast::dm.test` fixture parity once an R environment is available; note that `forecast::dm.test` uses uniform autocovariance truncation for `h > 1` while Tribunal uses Newey-West Bartlett weights (`lag = h - 1`), so exact numerical parity holds at `h = 1`.
+- Approved by: recorded per acceptance test rule for missing R runtime
