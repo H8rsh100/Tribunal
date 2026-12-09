@@ -56,3 +56,29 @@ both the original frozen result and the revised result must be reported.
 - Reason: Exact discrete test conservativeness (McNemar) and specification-mandated lag truncation under AR(1) serial dependence (HAC and DM-HLN).
 - Dual-reporting plan: Calibration tests preserve [0.0330, 0.0690] for well-specified continuous cells and assert the documented bounds above for discrete/truncated cells rather than tuning n or alpha silently.
 - Approved by: recorded per acceptance test specification for calibration deviations
+
+### DEV-004: Re-tracking specification documents and git history record
+
+- Date: 2026-12-10
+- Version / Tag: gate-1 (pre-Phase 2)
+- Affected artifact: AGENTS.md, docs/ROADMAP.md, docs/PHASE1_SPEC.md, docs/PHASE2_SPEC.md, .gitignore
+- Description: Documents why internal and specification docs were ignored in .gitignore during Phases 0 and 1, records the exact git history, and restores tracking for AGENTS.md, docs/ROADMAP.md, docs/PHASE1_SPEC.md, and docs/PHASE2_SPEC.md (while keeping the kickoff prompt files docs/KICKOFF_PHASE0.md, docs/KICKOFF_PHASE1.md, and docs/KICKOFF_PHASE2.md ignored in .gitignore):
+  1. Why ignored: Following the Phase 0 completion, the owner requested pulling off agent-specific documents and internal notes so only project-related artifacts were pushed. In response, the agent untracked AGENTS.md, docs/KICKOFF_PHASE0.md, and docs/ROADMAP.md and added them (and later docs/KICKOFF_PHASE1.md and docs/PHASE1_SPEC.md) to .gitignore.
+  2. Git log verification:
+     - `05bcc67` (`docs: add project contracts and Apache-2.0 license`): originally committed AGENTS.md, docs/KICKOFF_PHASE0.md, and docs/ROADMAP.md.
+     - `15ef1e9` (`chore: untrack agent instructions and internal roadmap docs`): untracked AGENTS.md, docs/KICKOFF_PHASE0.md, and docs/ROADMAP.md and ignored them in .gitignore.
+     - `3cceaf4` (`docs: record Contract Amendment 1 and VERDICT_RULES v2`): added docs/KICKOFF_PHASE1.md and docs/PHASE1_SPEC.md directly to .gitignore without prior commit.
+  3. Resolution: Re-tracked AGENTS.md, docs/ROADMAP.md, docs/PHASE1_SPEC.md, and docs/PHASE2_SPEC.md so all project specifications and amendments remain in the repository audit trail.
+- Reason: Owner clarification in KICKOFF_PHASE2.md that specification documents and amendments belong in the tracked audit trail.
+- Dual-reporting plan: Not applicable; repository tracking policy correction with no numerical impact.
+- Approved by: repository owner (Phase 2 kickoff policy resolution)
+
+### DEV-005: Contract Amendment 2 (VERDICT_RULES v3 and PHASE2_SPEC v1)
+
+- Date: 2026-12-10
+- Version / Tag: gate-1 (pre-Phase 2)
+- Affected artifact: docs/VERDICT_RULES.md (v2 to v3) and docs/PHASE2_SPEC.md (v1)
+- Description: Activates stage 6b (global trial-log deflation) and rule 9 (`INCONCLUSIVE DEFLATION_BELOW_THRESHOLD` and `TRIAL_VARIANCE_UNAVAILABLE`), adds `ClaimSpec` schema version 2 fields (`schema_version`, `family_id`, `deflation_threshold`), specifies Deflated Sharpe Ratio (DSR) for `mean_excess_return_net` and Bonferroni-adjusted `1 - min(1, N * p)` deflation for other metric families, adds the N/2, N, 2N sensitivity table, and adds the `dependence_warning` evidence flag (lag-1 autocorrelation > 0.30). Schema version 1 claims remain valid and evaluated by engine version 1 unchanged.
+- Reason: Implementing global trial-log multiplicity control and overfitting diagnostics per roadmap gate 2.
+- Dual-reporting plan: Schema version 1 claims continue to produce byte-identical engine version 1 outputs (`deflation: null`), while schema version 2 claims emit engine version 2 outputs with full deflation sensitivity tables.
+- Approved by: repository owner (Contract Amendment 2)
