@@ -1,3 +1,25 @@
 """Verdict decision engine and immutable result records."""
 
-__all__: list[str] = []
+from tribunal.verdict.engine import (
+    BaselineEvaluation,
+    DetectorOutcome,
+    DetectorStatus,
+    FoldInput,
+    VerdictReasonCode,
+    VerdictRecord,
+    VerdictStatus,
+    evaluate_claim,
+    write_verdict_record,
+)
+
+__all__: list[str] = [
+    "BaselineEvaluation",
+    "DetectorOutcome",
+    "DetectorStatus",
+    "FoldInput",
+    "VerdictReasonCode",
+    "VerdictRecord",
+    "VerdictStatus",
+    "evaluate_claim",
+    "write_verdict_record",
+]
