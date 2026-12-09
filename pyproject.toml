@@ -10,9 +10,13 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
+    "arch>=9.0.0",
     "duckdb>=1.1.0",
+    "numpy>=2.5.5",
     "polars>=1.0.0",
     "pydantic>=2.10.0",
+    "scipy>=1.18.1",
+    "statsmodels>=0.15.0",
     "typer>=0.15.0",
 ]
 
@@ -42,6 +46,10 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["scipy", "scipy.*", "statsmodels", "statsmodels.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
