@@ -54,6 +54,9 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+markers = [
+    "slow: slow Monte Carlo calibration and planted-signal suites run in nightly CI",
+]
 
 [tool.coverage.run]
 source = ["src/tribunal"]

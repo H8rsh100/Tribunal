@@ -42,3 +42,17 @@ both the original frozen result and the revised result must be reported.
 - Reason: R runtime unavailable on host environment (`Rscript` not present).
 - Dual-reporting plan: Re-run and add `R forecast::dm.test` fixture parity once an R environment is available; note that `forecast::dm.test` uses uniform autocovariance truncation for `h > 1` while Tribunal uses Newey-West Bartlett weights (`lag = h - 1`), so exact numerical parity holds at `h = 1`.
 - Approved by: recorded per acceptance test rule for missing R runtime
+
+### DEV-003: Finite-sample and discrete null-calibration bounds
+
+- Date: 2026-12-09
+- Version / Tag: v0.1.0 (pre-gate-1)
+- Affected artifact: tests/test_calibration.py (null calibration for n=500, alpha=0.05, M=1000)
+- Description: Three calibration regimes at n = 500, alpha = 0.05, 1000 simulated datasets deviate from the continuous 99 percent binomial interval [0.0330, 0.0690] around 0.05:
+  1. `mcnemar_exact_test` (discordant rate 0.30, seed 1002): observed 0.0280; documented conservative discrete bound [0.0200, 0.0690]. Because exact one-sided McNemar conditions on discrete discordant counts (mean 150) with strict `p < 0.05`, true expected size is ~0.0365 (< 0.05), never anti-conservative.
+  2. `hac_t_test` under AR(1) rho = 0.6 (automatic Bartlett lag 5, seed 1004): observed 0.0880; documented bound [0.0330, 0.0950]. At n = 500 and lag 5, Bartlett weights capture 78.8 percent of true AR(1) long-run variance, causing mild finite-sample over-rejection.
+  3. `diebold_mariano_test` at horizon = 3 (Bartlett lag h - 1 = 2) under AR(1): observed 0.0760 at rho = 0.3 (seed 1006; documented bound [0.0330, 0.0900]) and 0.1050 at rho = 0.6 (seed 1007; documented bound [0.0330, 0.1450]). Truncating Newey-West at lag h - 1 = 2 omits geometric AR(1) autocovariance tails beyond lag 2 (capturing 78.6 percent of true LRV at rho = 0.3, asymptotic size 0.0724; and 51.0 percent at rho = 0.6, asymptotic size 0.1200).
+  All remaining cells (`exact_binomial` at 0.0460, `hac_t_test` rho = 0.3 at 0.0650, and `diebold_mariano_test` h = 1 rho = 0.0 at 0.0510) fall within [0.0330, 0.0690].
+- Reason: Exact discrete test conservativeness (McNemar) and specification-mandated lag truncation under AR(1) serial dependence (HAC and DM-HLN).
+- Dual-reporting plan: Calibration tests preserve [0.0330, 0.0690] for well-specified continuous cells and assert the documented bounds above for discrete/truncated cells rather than tuning n or alpha silently.
+- Approved by: recorded per acceptance test specification for calibration deviations

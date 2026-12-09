@@ -1,4 +1,4 @@
-.PHONY: setup lint test bench reproduce
+.PHONY: setup lint test test-slow test-all bench reproduce
 
 UV ?= uv
 
@@ -13,6 +13,12 @@ lint:
 	$(UV) run python scripts/check_style.py
 
 test:
+	$(UV) run pytest -m "not slow" --cov=tribunal --cov-report=term-missing
+
+test-slow:
+	$(UV) run pytest -m slow
+
+test-all:
 	$(UV) run pytest --cov=tribunal --cov-report=term-missing
 
 bench:
