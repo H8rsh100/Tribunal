@@ -242,3 +242,58 @@ def test_enum_and_model_types() -> None:
     for override in extra_invalid:
         with pytest.raises(ValidationError):
             ClaimSpec.model_validate(_valid_payload(**override))
+
+
+def test_schema_version_1_golden_regression_and_v2_fields() -> None:
+    """Schema v1 preserves Phase 1 claim_id verbatim; schema v2 validates new fields."""
+    expected_v1_id = "a98b3e19ec187a6640b676abf6dc96f95541aa64acc7fd2d0639045c5666b21e"
+    spec_implicit = ClaimSpec.model_validate(_valid_payload())
+    spec_explicit = ClaimSpec.model_validate(_valid_payload(schema_version=1))
+    assert spec_implicit.schema_version == 1
+    assert spec_implicit.claim_id == expected_v1_id
+    assert spec_explicit.claim_id == expected_v1_id
+    assert spec_implicit.canonical_bytes() == spec_explicit.canonical_bytes()
+
+    # Schema v1 rejects v2-only fields.
+    with pytest.raises(ValidationError):
+        ClaimSpec.model_validate(_valid_payload(family_id="momentum_us"))
+    with pytest.raises(ValidationError):
+        ClaimSpec.model_validate(_valid_payload(deflation_threshold=0.95))
+
+    # Schema v2 requires family_id and deflation_threshold in (0, 1).
+    spec_v2 = ClaimSpec.model_validate(
+        _valid_payload(
+            schema_version=2,
+            family_id="  momentum_us  ",
+            deflation_threshold=0.95,
+        )
+    )
+    assert spec_v2.schema_version == 2
+    assert spec_v2.family_id == "momentum_us"
+    assert spec_v2.deflation_threshold == 0.95
+    assert spec_v2.claim_id != expected_v1_id
+    assert '"schema_version":2' in spec_v2.canonical_json()
+
+    spec_v2_other_fam = ClaimSpec.model_validate(
+        _valid_payload(schema_version=2, family_id="momentum_eu", deflation_threshold=0.95)
+    )
+    spec_v2_other_thr = ClaimSpec.model_validate(
+        _valid_payload(schema_version=2, family_id="momentum_us", deflation_threshold=0.90)
+    )
+    assert spec_v2.claim_id != spec_v2_other_fam.claim_id
+    assert spec_v2.claim_id != spec_v2_other_thr.claim_id
+
+    for bad_v2 in (
+        {"schema_version": 2},
+        {"schema_version": 2, "family_id": "momentum_us"},
+        {"schema_version": 2, "deflation_threshold": 0.95},
+        {"schema_version": 2, "family_id": "   ", "deflation_threshold": 0.95},
+        {"schema_version": 2, "family_id": 123, "deflation_threshold": 0.95},
+        {"schema_version": 2, "family_id": "fam", "deflation_threshold": 0.0},
+        {"schema_version": 2, "family_id": "fam", "deflation_threshold": 1.0},
+        {"schema_version": 2, "family_id": "fam", "deflation_threshold": True},
+        {"schema_version": 3, "family_id": "fam", "deflation_threshold": 0.95},
+        {"schema_version": True},
+    ):
+        with pytest.raises(ValidationError):
+            ClaimSpec.model_validate(_valid_payload(**bad_v2))

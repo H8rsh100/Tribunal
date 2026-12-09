@@ -159,6 +159,7 @@ class ClaimSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    schema_version: int = 1
     hypothesis: str
     universe_rule: str
     data_window: DataWindow
@@ -174,6 +175,8 @@ class ClaimSpec(BaseModel):
     audit_mode: AuditMode
     seed: int
     accepted_undetectable_risks: tuple[str, ...] = Field(default=())
+    family_id: str | None = None
+    deflation_threshold: float | None = None
 
     @field_validator("hypothesis", "universe_rule", mode="before")
     @classmethod
@@ -191,10 +194,27 @@ class ClaimSpec(BaseModel):
             raise ValueError(msg)
         return value.strip()
 
-    @field_validator("horizon", "planned_trials", "seed", mode="before")
+    @field_validator("schema_version", "horizon", "planned_trials", "seed", mode="before")
     @classmethod
     def _validate_strict_ints(cls, value: Any, info: Any) -> int:
         return _reject_bool_int(value, str(info.field_name))
+
+    @field_validator("family_id", mode="before")
+    @classmethod
+    def _validate_family_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            msg = "family_id must be a non-empty string."
+            raise ValueError(msg)
+        return value.strip()
+
+    @field_validator("deflation_threshold", mode="before")
+    @classmethod
+    def _validate_deflation_threshold(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        return _reject_bool_finite_float(value, "deflation_threshold")
 
     @field_validator("alpha", "delta", "min_fold_consistency", mode="before")
     @classmethod
@@ -257,13 +277,36 @@ class ClaimSpec(BaseModel):
             msg = "Costs apply only to mean_excess_return_net."
             raise ValueError(msg)
 
+        if self.schema_version == 1:
+            if self.family_id is not None or self.deflation_threshold is not None:
+                msg = "family_id and deflation_threshold require schema_version 2."
+                raise ValueError(msg)
+        elif self.schema_version == 2:
+            if self.family_id is None:
+                msg = "family_id is required when schema_version is 2."
+                raise ValueError(msg)
+            if self.deflation_threshold is None or not (0.0 < self.deflation_threshold < 1.0):
+                msg = (
+                    "deflation_threshold is required and must lie in (0.0, 1.0) "
+                    "for schema_version 2."
+                )
+                raise ValueError(msg)
+        else:
+            msg = f"Unsupported schema_version: {self.schema_version}. Expected 1 or 2."
+            raise ValueError(msg)
+
         return self
 
     def to_canonical_dict(self) -> dict[str, JsonValue]:
         """Return a deterministic JSON-ready dictionary of all ClaimSpec fields."""
         from tribunal.spec.canonical import normalize_for_canonical_json
 
-        dumped = normalize_for_canonical_json(self.model_dump(mode="json"))
+        raw = self.model_dump(mode="json")
+        if self.schema_version == 1:
+            raw.pop("schema_version", None)
+            raw.pop("family_id", None)
+            raw.pop("deflation_threshold", None)
+        dumped = normalize_for_canonical_json(raw)
         if not isinstance(dumped, dict):
             msg = "Unexpected non-dict canonical serialization for ClaimSpec."
             raise TypeError(msg)
