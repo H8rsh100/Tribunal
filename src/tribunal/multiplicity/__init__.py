@@ -12,6 +12,7 @@ from tribunal.multiplicity.dsr import (
     family_trial_summary,
     probabilistic_sharpe_ratio,
 )
+from tribunal.multiplicity.pbo import PboResult, compute_pbo
 from tribunal.multiplicity.trial_log import (
     GENESIS_PREV_HASH,
     ReturnSummaryStats,
@@ -31,11 +32,13 @@ __all__: list[str] = [
     "DeflationSensitivityRow",
     "DsrResult",
     "MultiplicityComputationError",
+    "PboResult",
     "ReturnSummaryStats",
     "TrialLogTamperError",
     "TrialRecord",
     "TrialVarianceUnavailableError",
     "append_trial",
+    "compute_pbo",
     "compute_return_summary_stats",
     "count_distinct",
     "deflated_sharpe_from_series",
