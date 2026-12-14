@@ -82,3 +82,26 @@ both the original frozen result and the revised result must be reported.
 - Reason: Implementing global trial-log multiplicity control and overfitting diagnostics per roadmap gate 2.
 - Dual-reporting plan: Schema version 1 claims continue to produce byte-identical engine version 1 outputs (`deflation: null`), while schema version 2 claims emit engine version 2 outputs with full deflation sensitivity tables.
 - Approved by: repository owner (Contract Amendment 2)
+
+### DEV-006: Bailey and Lopez de Prado (2014) paper worked example unavailability
+
+- Date: 2026-12-14
+- Version / Tag: v0.1.0 (pre-gate-2)
+- Affected artifact: tests/test_cross_checks.py (PHASE2_SPEC.md section 7.1)
+- Description: No local copy of Bailey and Lopez de Prado (2014) is present in the workspace and network lookups are prohibited during implementation. Expected values were not fabricated from memory.
+- Reason: Absence of local source text and prohibition on unapproved network lookups or invented benchmark numbers.
+- Dual-reporting plan: Section 7 validation relies on 7.2 (Monte Carlo SR0 verification for N in {10, 100} and T in {250, 1000}), 7.3 (cross-check against `overfitlab==0.1.1` and an independent scalar paper-formula transcription), and 7.4 (200-matrix noise and strong-edge PBO behavior).
+- Approved by: recorded per PHASE2_SPEC.md section 7.1 and KICKOFF_PHASE2.md
+
+### DEV-007: External cross-check library selection and definitional differences
+
+- Date: 2026-12-14
+- Version / Tag: v0.1.0 (pre-gate-2)
+- Affected artifact: pyproject.toml, uv.lock, tests/test_cross_checks.py (PHASE2_SPEC.md section 7.3)
+- Description:
+  1. Evaluated `overfitlab==0.1.1` (MIT License) and `holdout==0.3.0` (Apache-2.0 License), both license-compatible with Apache-2.0. Inspection of `holdout==0.3.0` revealed it is an LLM dissent-panel evaluation tool rather than a financial DSR/PBO implementation; `holdout` was removed from dev dependencies and substituted with an independent scalar/non-vectorized transcription of the 2014 DSR and 2015 CSCV formulas inside `tests/test_cross_checks.py`.
+  2. Recorded definitional difference between `tribunal.multiplicity.compute_pbo` and `overfitlab.pbo_cscv`: when `T` is not divisible by `S`, `overfitlab.pbo_cscv` truncates the trailing `T % S` observations, whereas `tribunal` preserves all observations via `np.array_split`. Cross-check parity holds to `1e-12` under matched `T % S == 0`.
+  3. Recorded definitional difference for single-column `dsr_from_returns`: `overfitlab.dsr_from_returns` substitutes null variance `1 / (T - 1)` when `M == 1`, whereas `tribunal` sets `SR0 = 0` when `N == 1` and raises `TrialVarianceUnavailableError` when `N >= 2` with fewer than 2 distinct logged trials. Cross-check parity holds under matched `(sr, n_obs, n_trials, var_trials, skew, kurtosis)`.
+- Reason: `holdout` does not implement DSR or PBO; matched-definition cross-checking prevents false mismatches from boundary differences.
+- Dual-reporting plan: Both matched-setting parity (`<= 1e-12`) and divergent edge behavior (`T % S != 0`) are asserted in `tests/test_cross_checks.py`.
+- Approved by: recorded per PHASE2_SPEC.md section 7.3
