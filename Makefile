@@ -16,7 +16,7 @@ test:
 	$(UV) run pytest -m "not slow" --cov=tribunal --cov-report=term-missing
 
 test-slow:
-	$(UV) run pytest -m slow
+	$(UV) run pytest -m slow -v
 
 test-all:
 	$(UV) run pytest --cov=tribunal --cov-report=term-missing

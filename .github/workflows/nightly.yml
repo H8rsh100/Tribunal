@@ -24,5 +24,5 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
-      - name: Run slow calibration and planted-signal suite
+      - name: Run slow calibration, SR0 Monte Carlo, and PBO noise suites
         run: make test-slow

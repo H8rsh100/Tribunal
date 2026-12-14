@@ -156,7 +156,7 @@ def test_return_baselines_buy_and_hold_and_flat_with_costs() -> None:
     np.testing.assert_allclose(no_cost, np.array([0.02, -0.01]))
 
 
-def test_baseline_validation_and_error_cases() -> None:
+def test_baseline_validation_and_error_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     """Disallowed metric/baseline pairs and invalid inputs raise ValueError."""
     y = np.array([0.01, 0.02, 0.03, 0.04], dtype=np.float64)
     ctx = BaselineContext(target=y, train_indices=(0, 1), test_indices=(2, 3), horizon=1)
@@ -177,3 +177,54 @@ def test_baseline_validation_and_error_cases() -> None:
 
     with pytest.raises(ValueError, match="horizon must be at least 1"):
         BaselineContext(target=y, train_indices=(0,), test_indices=(1,), horizon=0)
+
+    with pytest.raises(ValueError, match="1-dimensional array"):
+        BaselineContext(target=np.zeros((2, 2)), train_indices=(0,), test_indices=(1,))
+
+    with pytest.raises(ValueError, match="match target shape"):
+        BaselineContext(
+            target=y,
+            train_indices=(0, 1),
+            test_indices=(2, 3),
+            returns=np.zeros(2),
+        )
+
+    with pytest.raises(ValueError, match="identical shapes"):
+        apply_proportional_costs(
+            np.ones(2),
+            np.ones(3),
+            CostSpec(model=CostModelType.NONE),
+        )
+
+    short_ctx = BaselineContext(
+        target=np.full(8, 0.01),
+        train_indices=(0, 1, 2, 3, 4),
+        test_indices=(5, 6),
+        returns=np.full(8, 0.01),
+    )
+    with pytest.raises(ValueError, match="at least 10 training observations"):
+        compute_baseline_predictions(BaselineName.GARCH11, PrimaryMetric.QLIKE, short_ctx)
+
+    # Test QLIKE negative forecast guard cleanly via monkeypatched public registry entry.
+    def _bad_var_fn(context: BaselineContext) -> np.ndarray:
+        return np.zeros(len(context.test_indices), dtype=np.float64)
+
+    monkeypatch.setitem(BASELINE_REGISTRY, BaselineName.HISTORICAL_MEAN, _bad_var_fn)
+    pos_ctx = BaselineContext(
+        target=np.full(6, 0.02),
+        train_indices=(0, 1, 2),
+        test_indices=(3, 4),
+    )
+    with pytest.raises(ValueError, match="forecast variance must be strictly positive"):
+        compute_baseline_predictions(BaselineName.HISTORICAL_MEAN, PrimaryMetric.QLIKE, pos_ctx)
+
+    # Test test_vals <= 0 guard in QLIKE.
+    bad_test_ctx = BaselineContext(
+        target=np.array([0.02, 0.02, 0.02, 0.0]),
+        train_indices=(0, 1, 2),
+        test_indices=(3,),
+    )
+    with pytest.raises(ValueError, match="realized variance proxy must be strictly positive"):
+        compute_baseline_predictions(
+            BaselineName.HISTORICAL_MEAN, PrimaryMetric.QLIKE, bad_test_ctx
+        )
