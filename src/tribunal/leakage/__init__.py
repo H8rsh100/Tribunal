@@ -29,6 +29,10 @@ from tribunal.leakage.models import (
     PipelineSpec,
     UndetectableReason,
 )
+from tribunal.leakage.whitebox import (
+    detect_full_data_preprocessing,
+    detect_lookahead,
+)
 
 __all__: list[str] = [
     "DeterminismCheckResult",
@@ -47,6 +51,8 @@ __all__: list[str] = [
     "build_validated_features",
     "check_pipeline_determinism",
     "detect_cross_split_duplicates",
+    "detect_full_data_preprocessing",
+    "detect_lookahead",
     "detect_overlapping_label_windows",
     "detect_shuffled_cv_dependence",
     "detect_survivorship_universe",
