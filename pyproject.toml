@@ -15,6 +15,7 @@ dependencies = [
     "numpy>=2.5.5",
     "polars>=1.0.0",
     "pydantic>=2.10.0",
+    "scikit-learn>=1.10.0",
     "scipy>=1.18.1",
     "statsmodels>=0.15.0",
     "typer>=0.15.0",
@@ -50,7 +51,7 @@ warn_unreachable = true
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["scipy", "scipy.*", "statsmodels", "statsmodels.*"]
+module = ["scipy", "scipy.*", "statsmodels", "statsmodels.*", "sklearn", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

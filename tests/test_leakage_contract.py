@@ -17,7 +17,9 @@ from tribunal.leakage import (
     PipelineSpec,
     UndetectableReason,
     WhiteBoxPipeline,
+    array_max_diff,
     check_pipeline_determinism,
+    frames_close,
 )
 
 
@@ -389,3 +391,26 @@ def test_contract_validation_and_frame_edge_cases() -> None:
             train_idx=tuple(range(0, 20)),
             test_idx=tuple(range(25, 35)),
         )
+
+
+def test_array_and_frame_comparison_mismatches() -> None:
+    """Cover shape, NaN/inf, null, dtype, and non-float mismatch branches cleanly."""
+    assert array_max_diff(np.zeros(2), np.zeros(3)) == (False, float("inf"))
+    assert array_max_diff(np.array([np.nan]), np.array([0.0])) == (False, float("inf"))
+    assert array_max_diff(np.array([np.inf]), np.array([0.0])) == (False, float("inf"))
+    assert array_max_diff(np.array([np.inf]), np.array([-np.inf])) == (False, float("inf"))
+    assert array_max_diff(np.array([np.nan, np.inf]), np.array([np.nan, np.inf])) == (True, 0.0)
+
+    df_a = pl.DataFrame({"x": [1.0, None], "y": [1, 2]})
+    assert frames_close(df_a, pl.DataFrame({"z": [1.0, None], "y": [1, 2]}))[0] is False
+    assert frames_close(df_a, pl.DataFrame({"x": [1, 2], "y": [1, 2]}))[0] is False
+    assert frames_close(df_a, pl.DataFrame({"x": [1.0, 2.0], "y": [1, 2]}))[0] is False
+    assert frames_close(df_a, pl.DataFrame({"x": [1.0, np.nan], "y": [1, 2]}))[0] is False
+    assert frames_close(df_a, pl.DataFrame({"x": [1.0, None], "y": [1, 3]}))[0] is False
+    assert (
+        frames_close(
+            pl.DataFrame({"x": [1.0, np.nan]}),
+            pl.DataFrame({"x": [1.0, 2.0]}),
+        )[0]
+        is False
+    )
