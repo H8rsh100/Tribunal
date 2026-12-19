@@ -1,4 +1,4 @@
-.PHONY: setup lint test test-slow test-all bench reproduce
+.PHONY: setup lint test test-slow test-all bench-dev bench reproduce
 
 UV ?= uv
 
@@ -21,9 +21,11 @@ test-slow:
 test-all:
 	$(UV) run pytest --cov=tribunal --cov-report=term-missing
 
+bench-dev:
+	$(UV) run --no-sync python scripts/run_bench.py --partition dev --thresholds bench/thresholds.json --output-dir bench/results/dev
+
 bench:
-	@printf "Benchmark runner is not available in this milestone.\n" >&2
-	@exit 1
+	$(UV) run --no-sync python scripts/run_bench.py --partition held_out --thresholds bench/thresholds.json --output-dir bench/results
 
 reproduce:
 	@printf "Reproduction pipeline is not available in this milestone.\n" >&2

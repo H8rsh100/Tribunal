@@ -170,6 +170,7 @@ def detect_lookahead(
     perturbation_scale: float = 5.0,
     seed: int = 0,
     determinism_result: DeterminismCheckResult | None = None,
+    base_features: pl.DataFrame | None = None,
 ) -> LeakageOutcome:
     """Detect L1 target lookahead (Probe A) and L8 input lookahead (Probe B) empirically."""
     if k_samples < 1:
@@ -204,16 +205,19 @@ def detect_lookahead(
             seed=seed,
         )
 
-    feat_base, mutated_base = build_validated_features(pipeline, raw, train_t)
-    if mutated_base:
-        return _undetectable_outcome(
-            detector_id="L1_L8",
-            leak_class=LeakClass.L1_L8,
-            reason_code=UndetectableReason.NONDETERMINISTIC_PIPELINE,
-            evidence={"mutated_input": True},
-            parameters=params,
-            seed=seed,
-        )
+    if base_features is not None:
+        feat_base = base_features
+    else:
+        feat_base, mutated_base = build_validated_features(pipeline, raw, train_t)
+        if mutated_base:
+            return _undetectable_outcome(
+                detector_id="L1_L8",
+                leak_class=LeakClass.L1_L8,
+                reason_code=UndetectableReason.NONDETERMINISTIC_PIPELINE,
+                evidence={"mutated_input": True},
+                parameters=params,
+                seed=seed,
+            )
 
     n_rows = raw.height
     lag = pipeline.spec.availability_lag
@@ -255,7 +259,7 @@ def detect_lookahead(
         rows_a = np.arange(start_a, n_rows, dtype=np.intp)
         if rows_a.size > 0:
             raw_a = _perturb_rows(raw, target_cols, rows_a, rng, perturbation_scale, shift_bias=1.0)
-            feat_a, _ = build_validated_features(pipeline, raw_a, train_t)
+            feat_a = pipeline.build_features(raw_a, train_t)
             diff_a, changed_a, cols_a = _diff_on_rows(feat_base, feat_a, (t,), tol=tol)
             probe_a_max_diff = max(probe_a_max_diff, diff_a)
             if changed_a > 0:
@@ -267,7 +271,7 @@ def detect_lookahead(
         rows_b = np.arange(start_b, n_rows, dtype=np.intp)
         if rows_b.size > 0 and input_cols:
             raw_b = _perturb_rows(raw, input_cols, rows_b, rng, perturbation_scale, shift_bias=1.0)
-            feat_b, _ = build_validated_features(pipeline, raw_b, train_t)
+            feat_b = pipeline.build_features(raw_b, train_t)
             diff_b, changed_b, cols_b = _diff_on_rows(feat_base, feat_b, (t,), tol=tol)
             probe_b_max_diff = max(probe_b_max_diff, diff_b)
             if changed_b > 0:
@@ -329,6 +333,7 @@ def detect_full_data_preprocessing(
     min_affected_train_fraction: float = 0.10,
     seed: int = 0,
     determinism_result: DeterminismCheckResult | None = None,
+    base_features: pl.DataFrame | None = None,
 ) -> LeakageOutcome:
     """Detect L2 preprocessing leakage where non-training rows affect training features."""
     if k_perturbations < 1:
@@ -364,16 +369,19 @@ def detect_full_data_preprocessing(
             seed=seed,
         )
 
-    feat_base, mutated_base = build_validated_features(pipeline, raw, train_t)
-    if mutated_base:
-        return _undetectable_outcome(
-            detector_id="L2",
-            leak_class=LeakClass.L2,
-            reason_code=UndetectableReason.NONDETERMINISTIC_PIPELINE,
-            evidence={"mutated_input": True},
-            parameters=params,
-            seed=seed,
-        )
+    if base_features is not None:
+        feat_base = base_features
+    else:
+        feat_base, mutated_base = build_validated_features(pipeline, raw, train_t)
+        if mutated_base:
+            return _undetectable_outcome(
+                detector_id="L2",
+                leak_class=LeakClass.L2,
+                reason_code=UndetectableReason.NONDETERMINISTIC_PIPELINE,
+                evidence={"mutated_input": True},
+                parameters=params,
+                seed=seed,
+            )
 
     train_set = set(train_t)
     min_test = min(test_t)
@@ -429,7 +437,7 @@ def detect_full_data_preprocessing(
             perturbation_scale,
             shift_bias=shift_bias,
         )
-        feat_pert, _ = build_validated_features(pipeline, raw_pert, train_t)
+        feat_pert = pipeline.build_features(raw_pert, train_t)
         diff, affected_rows, cols = _diff_on_rows(feat_base, feat_pert, target_train_rows, tol=tol)
         affected_frac = float(affected_rows) / float(len(target_train_rows))
         max_diff = max(max_diff, diff)

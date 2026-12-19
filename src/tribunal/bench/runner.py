@@ -1,0 +1,628 @@
+"""Benchmark runner, held-out freeze lock enforcement, and Markdown/JSON reporting."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
+
+from tribunal.bench.injectors import inject_leakage
+from tribunal.bench.pipelines import CLEAN_TEMPLATE_NAMES, build_clean_pipeline
+from tribunal.bench.tasks import (
+    BenchBundle,
+    BenchIntensity,
+    BenchPartition,
+    InjectedBundle,
+    SyntheticTaskSpec,
+    generate_synthetic_dataset,
+    generate_task_grid,
+)
+from tribunal.leakage import (
+    LeakageOutcome,
+    LeakClass,
+    LeakStatus,
+    check_pipeline_determinism,
+    detect_cross_split_duplicates,
+    detect_full_data_preprocessing,
+    detect_lookahead,
+    detect_overlapping_label_windows,
+    detect_shuffled_cv_dependence,
+    detect_survivorship_universe,
+    detect_test_set_selection,
+    wilson_interval,
+)
+from tribunal.spec import (
+    JsonValue,
+    canonical_json_str,
+    normalize_for_canonical_json,
+    sha256_canonical,
+)
+from tribunal.splits import SplitMode, WalkForwardSplitter
+
+BENCH_ALL_CLASSES: tuple[LeakClass, ...] = (
+    LeakClass.L1,
+    LeakClass.L2,
+    LeakClass.L3,
+    LeakClass.L4,
+    LeakClass.L5,
+    LeakClass.L6,
+    LeakClass.L7,
+    LeakClass.L8,
+)
+DETERMINISTIC_BY_CONSTRUCTION_CLASSES: tuple[LeakClass, ...] = (
+    LeakClass.L3,
+    LeakClass.L5,
+    LeakClass.L7,
+)
+INJECTION_INTENSITIES: tuple[BenchIntensity, ...] = (
+    BenchIntensity.LOW,
+    BenchIntensity.MEDIUM,
+    BenchIntensity.HIGH,
+)
+
+
+class HeldOutLockError(RuntimeError):
+    """Raised when running held-out benchmarks without a valid frozen git tag."""
+
+
+class DetectorThresholds(BaseModel):
+    """Tunable leakage detector hyperparameters serialized to bench/thresholds.json."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lookahead_k_samples: int = 10
+    lookahead_tol: float = 1e-9
+    lookahead_perturbation_scale: float = 5.0
+    l2_k_perturbations: int = 5
+    l2_tol: float = 1e-9
+    l2_perturbation_scale: float = 5.0
+    l2_min_affected_train_fraction: float = 0.08
+    l4_nn_quantile: float = 0.005
+    l4_distance_scale: float = 0.75
+    l4_min_near_dup_fraction: float = 0.03
+    l4_min_near_dup_count: int = 3
+    l5_max_overlapping_trials: int = 1
+    l6_ljung_box_lags: int = 10
+    l6_ljung_box_alpha: float = 0.05
+    l6_max_runs_ratio: float = 0.06
+    l6_min_fragmented_runs: int = 4
+    l6_check_squared_dependence: bool = False
+
+    def canonical_json(self) -> str:
+        """Return canonical UTF-8 JSON representation."""
+        return canonical_json_str(self.model_dump(mode="json"))
+
+    def canonical_hash(self) -> str:
+        """Return SHA-256 hex digest of canonical thresholds."""
+        return sha256_canonical(self.model_dump(mode="json"))
+
+
+class BenchRunRecord(BaseModel):
+    """Single deterministic benchmark execution entry emitted to runs.jsonl."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    partition: BenchPartition
+    task_id: str
+    template: str
+    horizon: int
+    length: int
+    signal: float
+    injected_class: LeakClass | None
+    intensity: BenchIntensity
+    detected_classes: tuple[LeakClass, ...]
+    target_detected: bool
+    clean_false_positive: bool
+    outcomes: dict[str, JsonValue]
+
+
+class BenchSummary(BaseModel):
+    """Aggregated benchmark statistics, CIs, and confusion matrix emitted to summary.json."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    partition: BenchPartition
+    thresholds_hash: str
+    thresholds: DetectorThresholds
+    clean_count: int
+    injected_count: int
+    deterministic_by_construction_classes: tuple[str, ...]
+    clean_fpr_per_detector: dict[str, JsonValue]
+    overall_clean_any_fpr: dict[str, JsonValue]
+    per_class_intensity: dict[str, JsonValue]
+    pooled_non_deterministic_med_high: dict[str, JsonValue]
+    confusion_matrix: dict[str, dict[str, int]]
+
+
+def _git_cmd(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def verify_held_out_freeze(
+    *,
+    repo_root: Path,
+    thresholds_path: Path,
+    tag_name: str = "bench-thresholds-frozen",
+) -> DetectorThresholds:
+    """Enforce freeze tag existence, clean working tree, and thresholds hash parity."""
+    if not thresholds_path.is_file():
+        msg = f"Thresholds file not found: {thresholds_path}."
+        raise HeldOutLockError(msg)
+
+    disk_raw = thresholds_path.read_text(encoding="utf-8")
+    disk_thresholds = DetectorThresholds.model_validate_json(disk_raw)
+
+    tag_check = _git_cmd(repo_root, "rev-parse", "-q", "--verify", f"refs/tags/{tag_name}")
+    if tag_check.returncode != 0:
+        msg = (
+            f"Refusing held-out benchmark: required freeze tag {tag_name!r} does not exist. "
+            "Run dev benchmark and await owner freeze sign-off."
+        )
+        raise HeldOutLockError(msg)
+
+    status_res = _git_cmd(repo_root, "status", "--porcelain")
+    if status_res.returncode != 0:
+        msg = "Refusing held-out benchmark: git status failed."
+        raise HeldOutLockError(msg)
+    dirty_lines = [line for line in status_res.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        msg = (
+            "Refusing held-out benchmark: working tree is not clean "
+            f"({len(dirty_lines)} dirty entries)."
+        )
+        raise HeldOutLockError(msg)
+
+    rel_path = thresholds_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    blob_res = _git_cmd(repo_root, "show", f"{tag_name}:{rel_path}")
+    if blob_res.returncode != 0:
+        msg = f"Refusing held-out benchmark: {rel_path!r} is not present at tag {tag_name!r}."
+        raise HeldOutLockError(msg)
+
+    frozen_thresholds = DetectorThresholds.model_validate_json(blob_res.stdout)
+    if frozen_thresholds.canonical_hash() != disk_thresholds.canonical_hash():
+        msg = (
+            "Refusing held-out benchmark: thresholds.json hash does not match frozen tag "
+            f"{tag_name!r}."
+        )
+        raise HeldOutLockError(msg)
+
+    return disk_thresholds
+
+
+def _make_clean_fold_variant(bundle: BenchBundle, rep_idx: int) -> BenchBundle:
+    if rep_idx == 0:
+        return bundle
+    mode = SplitMode.ROLLING if rep_idx % 2 == 1 else SplitMode.EXPANDING
+    init_train = round(bundle.task.length * 0.50)
+    test_size = max(50, round(bundle.task.length * (0.12 if rep_idx >= 2 else 0.15)))
+    folds = WalkForwardSplitter(
+        mode=mode,
+        initial_train_size=init_train,
+        test_size=test_size,
+        step=test_size,
+        horizon=bundle.horizon,
+        purge=bundle.horizon,
+        embargo=bundle.horizon,
+    ).split(bundle.task.length)
+    return BenchBundle(
+        task=bundle.task,
+        raw=bundle.raw.clone(),
+        folds=folds,
+        final_eval_idx=folds[-1].test_indices,
+        selection_log=bundle.selection_log,
+        observed_universe=bundle.observed_universe,
+        reference_history=bundle.reference_history,
+        horizon=bundle.horizon,
+    )
+
+
+def _evaluate_bundle(
+    *,
+    run_id: str,
+    partition: BenchPartition,
+    template_name: str,
+    bundle: InjectedBundle,
+    thresholds: DetectorThresholds,
+    seed: int,
+) -> BenchRunRecord:
+    fold = bundle.folds[-1]
+    det = check_pipeline_determinism(
+        bundle.pipeline, bundle.raw, fold.train_indices, fold.test_indices
+    )
+    features = bundle.pipeline.build_features(bundle.raw.clone(), fold.train_indices)
+    target_arr = bundle.raw.get_column(bundle.pipeline.spec.target_col).to_numpy()
+
+    out_la = detect_lookahead(
+        bundle.pipeline,
+        bundle.raw,
+        fold.train_indices,
+        fold.test_indices,
+        k_samples=thresholds.lookahead_k_samples,
+        tol=thresholds.lookahead_tol,
+        perturbation_scale=thresholds.lookahead_perturbation_scale,
+        seed=seed,
+        determinism_result=det,
+        base_features=features,
+    )
+    out_l2 = detect_full_data_preprocessing(
+        bundle.pipeline,
+        bundle.raw,
+        fold.train_indices,
+        fold.test_indices,
+        k_perturbations=thresholds.l2_k_perturbations,
+        tol=thresholds.l2_tol,
+        perturbation_scale=thresholds.l2_perturbation_scale,
+        min_affected_train_fraction=thresholds.l2_min_affected_train_fraction,
+        seed=seed,
+        determinism_result=det,
+        base_features=features,
+    )
+    out_l3 = detect_overlapping_label_windows(
+        bundle.folds,
+        horizon=bundle.horizon,
+        seed=seed,
+    )
+    out_l4 = detect_cross_split_duplicates(
+        features,
+        (fold,),
+        nn_quantile=thresholds.l4_nn_quantile,
+        distance_scale=thresholds.l4_distance_scale,
+        min_near_dup_fraction=thresholds.l4_min_near_dup_fraction,
+        min_near_dup_count=thresholds.l4_min_near_dup_count,
+        seed=seed,
+    )
+    out_l5 = detect_test_set_selection(
+        bundle.final_eval_idx,
+        bundle.selection_log,
+        max_overlapping_trials=thresholds.l5_max_overlapping_trials,
+        seed=seed,
+    )
+    out_l6 = detect_shuffled_cv_dependence(
+        target_arr,
+        bundle.folds,
+        ljung_box_lags=thresholds.l6_ljung_box_lags,
+        ljung_box_alpha=thresholds.l6_ljung_box_alpha,
+        max_runs_ratio=thresholds.l6_max_runs_ratio,
+        min_fragmented_runs=thresholds.l6_min_fragmented_runs,
+        check_squared_dependence=thresholds.l6_check_squared_dependence,
+        seed=seed,
+    )
+    out_l7 = detect_survivorship_universe(
+        bundle.observed_universe,
+        bundle.reference_history,
+        seed=seed,
+    )
+
+    all_outcomes: list[LeakageOutcome] = [out_la, out_l2, out_l3, out_l4, out_l5, out_l6, out_l7]
+    detected_set: set[LeakClass] = set()
+    if out_la.status == LeakStatus.DETECTED:
+        for attr in out_la.attributed_classes:
+            detected_set.add(attr)
+    for outcome in (out_l2, out_l3, out_l4, out_l5, out_l6, out_l7):
+        if outcome.status == LeakStatus.DETECTED:
+            detected_set.add(outcome.leak_class)
+
+    detected_sorted = tuple(c for c in BENCH_ALL_CLASSES if c in detected_set)
+    injected_cls = bundle.injected_class
+    target_detected = injected_cls in detected_set if injected_cls is not None else False
+    clean_fp = bool(detected_set) if injected_cls is None else False
+
+    outcomes_summary: dict[str, JsonValue] = {
+        o.detector_id: {
+            "status": o.status.value,
+            "reason_code": o.reason_code,
+            "attributed_classes": [c.value for c in o.attributed_classes],
+        }
+        for o in all_outcomes
+    }
+
+    return BenchRunRecord(
+        run_id=run_id,
+        partition=partition,
+        task_id=bundle.task.task_id,
+        template=template_name,
+        horizon=bundle.horizon,
+        length=bundle.task.length,
+        signal=bundle.task.signal,
+        injected_class=injected_cls,
+        intensity=bundle.intensity,
+        detected_classes=detected_sorted,
+        target_detected=target_detected,
+        clean_false_positive=clean_fp,
+        outcomes=outcomes_summary,
+    )
+
+
+def _format_rate_entry(count: int, total: int) -> dict[str, JsonValue]:
+    rate = float(count) / float(total) if total > 0 else 0.0
+    ci_lo, ci_hi = wilson_interval(count, total)
+    return {
+        "count": count,
+        "total": total,
+        "rate": rate,
+        "ci_low": ci_lo,
+        "ci_high": ci_hi,
+    }
+
+
+def _render_markdown_table(summary: BenchSummary) -> str:
+    lines: list[str] = [
+        f"# Tribunal Leakage Benchmark Report ({summary.partition.value})",
+        "",
+        "Synthetic tasks and injectors only. Real-code precision is tested in the audit study.",
+        "",
+        f"- Thresholds SHA-256: `{summary.thresholds_hash}`",
+        f"- Clean control runs: `{summary.clean_count}`",
+        f"- Injected runs: `{summary.injected_count}`",
+        f"- Deterministic classes: `{', '.join(summary.deterministic_by_construction_classes)}`",
+        "",
+        "## Clean Control False-Positive Rate",
+        "",
+        "| Detector | FP / n | FPR | Wilson 95% CI |",
+        "|---|---:|---:|---:|",
+    ]
+    for cls in BENCH_ALL_CLASSES:
+        row = summary.clean_fpr_per_detector[cls.value]
+        assert isinstance(row, dict)
+        lines.append(
+            f"| {cls.value} | {row['count']} / {row['total']} | {row['rate']:.4f} "
+            f"| [{row['ci_low']:.4f}, {row['ci_high']:.4f}] |"
+        )
+    overall = summary.overall_clean_any_fpr
+    lines.append(
+        f"| ANY | {overall['count']} / {overall['total']} | {overall['rate']:.4f} "
+        f"| [{overall['ci_low']:.4f}, {overall['ci_high']:.4f}] |"
+    )
+
+    lines.extend(
+        [
+            "",
+            "## Recall by Leakage Class and Intensity",
+            "",
+            "| Class | Mode | Intensity | TP / n | Recall | Wilson 95% CI |",
+            "|---|---|---|---:|---:|---:|",
+        ]
+    )
+    for cls in BENCH_ALL_CLASSES:
+        cls_map = summary.per_class_intensity[cls.value]
+        assert isinstance(cls_map, dict)
+        mode_str = (
+            "deterministic by construction"
+            if cls in DETERMINISTIC_BY_CONSTRUCTION_CLASSES
+            else "empirical"
+        )
+        for inten in INJECTION_INTENSITIES:
+            cell = cls_map[inten.value]
+            assert isinstance(cell, dict)
+            lines.append(
+                f"| {cls.value} | {mode_str} | {inten.value} | {cell['count']} / {cell['total']} "
+                f"| {cell['rate']:.4f} | [{cell['ci_low']:.4f}, {cell['ci_high']:.4f}] |"
+            )
+
+    pooled = summary.pooled_non_deterministic_med_high
+    lines.extend(
+        [
+            "",
+            "## Pooled Gate Metric (Non-Deterministic Classes: L1, L2, L4, L6, L8 at medium+high)",
+            "",
+            f"- Recall: `{pooled['count']} / {pooled['total']}` = `{pooled['rate']:.4f}` "
+            f"(Wilson 95% CI `[{pooled['ci_low']:.4f}, {pooled['ci_high']:.4f}]`)",
+            "",
+            "## Confusion Matrix (Ground Truth vs Detector Fired)",
+            "",
+            "| Ground Truth | n | " + " | ".join(c.value for c in BENCH_ALL_CLASSES) + " | ANY |",
+            "|---|---:|" + "---:|" * len(BENCH_ALL_CLASSES) + "---:|",
+        ]
+    )
+    gt_labels = ("clean", *(c.value for c in BENCH_ALL_CLASSES))
+    for gt in gt_labels:
+        cm_row = summary.confusion_matrix.get(gt, {})
+        cells = " | ".join(str(cm_row.get(c.value, 0)) for c in BENCH_ALL_CLASSES)
+        lines.append(f"| {gt} | {cm_row.get('TOTAL', 0)} | {cells} | {cm_row.get('ANY', 0)} |")
+
+    return "\n".join(lines) + "\n"
+
+
+def _aggregate_summary(
+    *,
+    partition: BenchPartition,
+    thresholds: DetectorThresholds,
+    records: Sequence[BenchRunRecord],
+) -> BenchSummary:
+    clean_recs = [r for r in records if r.injected_class is None]
+    inj_recs = [r for r in records if r.injected_class is not None]
+
+    clean_fpr: dict[str, JsonValue] = {}
+    for cls in BENCH_ALL_CLASSES:
+        fp = sum(1 for r in clean_recs if cls in r.detected_classes)
+        clean_fpr[cls.value] = _format_rate_entry(fp, len(clean_recs))
+    any_fp = sum(1 for r in clean_recs if r.clean_false_positive)
+    overall_clean_any = _format_rate_entry(any_fp, len(clean_recs))
+
+    per_class_intensity: dict[str, JsonValue] = {}
+    pooled_tp = 0
+    pooled_total = 0
+    for cls in BENCH_ALL_CLASSES:
+        cls_dict: dict[str, JsonValue] = {}
+        for inten in INJECTION_INTENSITIES:
+            subset = [r for r in inj_recs if r.injected_class == cls and r.intensity == inten]
+            tp = sum(1 for r in subset if r.target_detected)
+            entry = _format_rate_entry(tp, len(subset))
+            entry["deterministic_by_construction"] = cls in DETERMINISTIC_BY_CONSTRUCTION_CLASSES
+            cls_dict[inten.value] = entry
+            if cls not in DETERMINISTIC_BY_CONSTRUCTION_CLASSES and inten in (
+                BenchIntensity.MEDIUM,
+                BenchIntensity.HIGH,
+            ):
+                pooled_tp += tp
+                pooled_total += len(subset)
+        per_class_intensity[cls.value] = cls_dict
+
+    pooled_summary = _format_rate_entry(pooled_tp, pooled_total)
+
+    confusion: dict[str, dict[str, int]] = {}
+    gt_groups: list[tuple[str, list[BenchRunRecord]]] = [("clean", clean_recs)]
+    for cls in BENCH_ALL_CLASSES:
+        gt_groups.append((cls.value, [r for r in inj_recs if r.injected_class == cls]))
+    for gt_label, grp in gt_groups:
+        row_counts: dict[str, int] = {
+            c.value: sum(1 for r in grp if c in r.detected_classes) for c in BENCH_ALL_CLASSES
+        }
+        row_counts["ANY"] = sum(1 for r in grp if len(r.detected_classes) > 0)
+        row_counts["TOTAL"] = len(grp)
+        confusion[gt_label] = row_counts
+
+    return BenchSummary(
+        partition=partition,
+        thresholds_hash=thresholds.canonical_hash(),
+        thresholds=thresholds,
+        clean_count=len(clean_recs),
+        injected_count=len(inj_recs),
+        deterministic_by_construction_classes=tuple(
+            c.value for c in DETERMINISTIC_BY_CONSTRUCTION_CLASSES
+        ),
+        clean_fpr_per_detector=clean_fpr,
+        overall_clean_any_fpr=overall_clean_any,
+        per_class_intensity=per_class_intensity,
+        pooled_non_deterministic_med_high=pooled_summary,
+        confusion_matrix=confusion,
+    )
+
+
+def run_benchmark(
+    *,
+    partition: BenchPartition,
+    thresholds: DetectorThresholds,
+    output_dir: Path,
+    repo_root: Path | None = None,
+    thresholds_path: Path | None = None,
+    tasks_override: Sequence[SyntheticTaskSpec] | None = None,
+    templates_override: Sequence[str] | None = None,
+    clean_reps: int | None = None,
+    injected_task_limit: int | None = None,
+) -> BenchSummary:
+    """Execute synthetic leakage benchmark on dev or locked held_out partition."""
+    if partition == BenchPartition.HELD_OUT:
+        resolved_root = repo_root if repo_root is not None else Path.cwd()
+        resolved_th = (
+            thresholds_path
+            if thresholds_path is not None
+            else resolved_root / "bench" / "thresholds.json"
+        )
+        thresholds = verify_held_out_freeze(
+            repo_root=resolved_root,
+            thresholds_path=resolved_th,
+        )
+
+    part_tasks = (
+        list(tasks_override)
+        if tasks_override is not None
+        else [t for t in generate_task_grid() if t.partition == partition]
+    )
+    if not part_tasks:
+        msg = f"No tasks found for partition {partition!r}."
+        raise ValueError(msg)
+
+    templates = (
+        tuple(templates_override) if templates_override is not None else CLEAN_TEMPLATE_NAMES
+    )
+    resolved_clean_reps = (
+        clean_reps
+        if clean_reps is not None
+        else (
+            max(1, math.ceil(600 / (len(part_tasks) * len(templates))))
+            if partition == BenchPartition.HELD_OUT
+            else max(1, math.ceil(200 / (len(part_tasks) * len(templates))))
+        )
+    )
+    resolved_inj_limit = (
+        injected_task_limit
+        if injected_task_limit is not None
+        else (12 if partition == BenchPartition.HELD_OUT else 10)
+    )
+    inj_tasks = part_tasks[: min(resolved_inj_limit, len(part_tasks))]
+
+    base_cache: dict[str, BenchBundle] = {
+        task.task_id: generate_synthetic_dataset(task) for task in part_tasks
+    }
+    records: list[BenchRunRecord] = []
+
+    for rep_idx in range(resolved_clean_reps):
+        for task in part_tasks:
+            clean_bundle = _make_clean_fold_variant(base_cache[task.task_id], rep_idx)
+            for tmpl in templates:
+                run_seed = int(task.seed ^ (rep_idx * 1009))
+                pipe = build_clean_pipeline(tmpl, horizon=task.horizon, seed=run_seed)
+                bundle = inject_leakage(
+                    clean_bundle,
+                    pipe,
+                    leak_class=None,
+                    intensity=BenchIntensity.CLEAN,
+                    seed=run_seed,
+                )
+                run_id = f"clean_{task.task_id}_{tmpl}_r{rep_idx}"
+                records.append(
+                    _evaluate_bundle(
+                        run_id=run_id,
+                        partition=partition,
+                        template_name=tmpl,
+                        bundle=bundle,
+                        thresholds=thresholds,
+                        seed=run_seed,
+                    )
+                )
+
+    for task_idx, task in enumerate(inj_tasks):
+        clean_bundle = base_cache[task.task_id]
+        tmpl = templates[task_idx % len(templates)]
+        for cls in BENCH_ALL_CLASSES:
+            for inten in INJECTION_INTENSITIES:
+                run_seed = int(task.seed ^ (len(records) + 17))
+                pipe = build_clean_pipeline(tmpl, horizon=task.horizon, seed=run_seed)
+                bundle = inject_leakage(
+                    clean_bundle,
+                    pipe,
+                    leak_class=cls,
+                    intensity=inten,
+                    seed=run_seed,
+                )
+                run_id = f"inj_{cls.value}_{inten.value}_{task.task_id}_{tmpl}"
+                records.append(
+                    _evaluate_bundle(
+                        run_id=run_id,
+                        partition=partition,
+                        template_name=tmpl,
+                        bundle=bundle,
+                        thresholds=thresholds,
+                        seed=run_seed,
+                    )
+                )
+
+    summary = _aggregate_summary(partition=partition, thresholds=thresholds, records=records)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_lines = [
+        canonical_json_str(normalize_for_canonical_json(r.model_dump(mode="json"))) for r in records
+    ]
+    (output_dir / "runs.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+    summary_payload = normalize_for_canonical_json(summary.model_dump(mode="json"))
+    (output_dir / "summary.json").write_text(
+        json.dumps(summary_payload, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (output_dir / "bench_table.md").write_text(
+        _render_markdown_table(summary),
+        encoding="utf-8",
+    )
+    return summary
