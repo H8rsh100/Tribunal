@@ -485,7 +485,7 @@ def _aggregate_summary(
 
     return BenchSummary(
         partition=partition,
-        thresholds_hash=thresholds.canonical_hash(),
+        thresholds_hash=f"sha256:{thresholds.canonical_hash()}",
         thresholds=thresholds,
         clean_count=len(clean_recs),
         injected_count=len(inj_recs),

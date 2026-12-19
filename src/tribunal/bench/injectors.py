@@ -38,7 +38,8 @@ class _L1InjectedPipeline:
         target = raw.get_column(self.spec.target_col).to_numpy().astype(np.float64, copy=False)
         n = raw.height
         rng = np.random.default_rng(self._seed + 101)
-        scale = max(float(np.std(target)), 1e-4)
+        tr = np.asarray(tuple(int(i) for i in train_idx), dtype=np.intp)
+        scale = max(float(np.std(target[tr])), 1e-4)
 
         if self._intensity == BenchIntensity.LOW:
             mask = rng.random(n) < 0.25
@@ -88,7 +89,8 @@ class _L8InjectedPipeline:
         ex0 = raw.get_column("exog_0").to_numpy().astype(np.float64, copy=False)
         rng = np.random.default_rng(self._seed + 202)
         step = max(1, 1 if d == 0 else d)
-        ret_scale = max(float(np.std(ret)), 1e-4)
+        tr = np.asarray(tuple(int(i) for i in train_idx), dtype=np.intp)
+        ret_scale = max(float(np.std(ret[tr])), 1e-4)
 
         future_ex0 = np.zeros(n, dtype=np.float64)
         if n > step:
