@@ -12,6 +12,7 @@ requires-python = ">=3.12"
 dependencies = [
     "arch>=9.0.0",
     "duckdb>=1.1.0",
+    "lightgbm>=4.7.0",
     "numpy>=2.5.5",
     "polars>=1.0.0",
     "pydantic>=2.10.0",
