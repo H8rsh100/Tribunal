@@ -115,3 +115,25 @@ both the original frozen result and the revised result must be reported.
 - Reason: Eliminating ambiguity between L1 and L8 attribution and enforcing leak-free dev vs held-out benchmark tuning.
 - Dual-reporting plan: Benchmark reports list deterministic-by-construction classes separately from skill-gated detectors and evaluate pooled medium/high held-out recall against the frozen thresholds without modification.
 - Approved by: repository owner (Contract Amendment 3)
+
+### DEV-009: Independent cross-check verification with holdout-backtest
+
+- Date: 2026-12-19
+- Version / Tag: v0.1.0 (phase-3)
+- Affected artifact: pyproject.toml, uv.lock, tests/test_cross_checks.py (PHASE3_SPEC.md section 1)
+- Description:
+  1. Evaluated and added `holdout-backtest==0.1.0` (MIT License, Apache-2.0 compatible) as a dev dependency providing the typed `holdout` package in place of the unrelated `holdout==0.3.0` package recorded in DEV-007.
+  2. Verified `tribunal.multiplicity` parity to `1e-12` against `holdout.probabilistic_sharpe_ratio`, `holdout.expected_maximum_sharpe`, `holdout.deflated_sharpe_ratio`, `holdout.deflate_trials`, and `holdout.probability_of_backtest_overfitting` on both divisible (`T=160, S=16`) and non-divisible (`T=125, S=8`) return matrices.
+  3. Noted two scope/convention notes: (a) `holdout.probability_of_backtest_overfitting` distributes remainder rows `T % S` across the leading blocks via `_block_bounds`, matching `numpy.array_split` in `tribunal.multiplicity.compute_pbo` (whereas `overfitlab.pbo_cscv` truncates trailing remainder rows); (b) `holdout.deflate_trials` computes trial Sharpe variance directly across input matrix columns without config deduplication or `N/2, N, 2N` sensitivity reporting.
+- Approved by: repository owner (PHASE3_SPEC.md Task 1)
+
+### DEV-009: Independent cross-check verification with holdout-backtest
+
+- Date: 2026-12-19
+- Version / Tag: v0.1.0 (phase-3)
+- Affected artifact: pyproject.toml, uv.lock, tests/test_cross_checks.py (PHASE3_SPEC.md section 1)
+- Description:
+  1. Evaluated and added `holdout-backtest==0.1.0` (MIT License, Apache-2.0 compatible) as a dev dependency providing the typed `holdout` package in place of the unrelated `holdout==0.3.0` package recorded in DEV-007.
+  2. Verified `tribunal.multiplicity` parity to `1e-12` against `holdout.probabilistic_sharpe_ratio`, `holdout.expected_maximum_sharpe`, `holdout.deflated_sharpe_ratio`, `holdout.deflate_trials`, and `holdout.probability_of_backtest_overfitting` on both divisible (`T=160, S=16`) and non-divisible (`T=125, S=8`) return matrices.
+  3. Noted two scope/convention notes: (a) `holdout.probability_of_backtest_overfitting` distributes remainder rows `T % S` across the leading blocks via `_block_bounds`, matching `numpy.array_split` in `tribunal.multiplicity.compute_pbo` (whereas `overfitlab.pbo_cscv` truncates trailing remainder rows); (b) `holdout.deflate_trials` computes trial Sharpe variance directly across input matrix columns without config deduplication or `N/2, N, 2N` sensitivity reporting.
+- Approved by: repository owner (PHASE3_SPEC.md Task 1)

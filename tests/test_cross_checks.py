@@ -1,4 +1,4 @@
-"""Cross-checks for DSR, SR0, and PBO against overfitlab, scalar formulas, and Monte Carlo."""
+"""Cross-checks for DSR, SR0, and PBO against overfitlab, holdout-backtest, scalar, and MC."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import itertools
 import math
 from pathlib import Path
 
+import holdout
 import numpy as np
 import overfitlab
 import pytest
@@ -76,7 +77,7 @@ def _scalar_cscv_pbo(matrix: NDArray[np.float64], n_slices: int) -> tuple[float,
 
 
 def test_dsr_parity_against_overfitlab_and_scalar_reference(tmp_path: Path) -> None:
-    """PSR, SR0, and DSR match overfitlab==0.1.1 and scalar formulas to 1e-12."""
+    """PSR, SR0, and DSR match overfitlab, holdout-backtest, and scalar formulas to 1e-12."""
     cases = [
         (0.18, 250, 10, 0.004, 0.0, 3.0),
         (0.24, 500, 50, 0.008, -0.6, 5.2),
@@ -85,16 +86,22 @@ def test_dsr_parity_against_overfitlab_and_scalar_reference(tmp_path: Path) -> N
     for sr_hat, n_obs, n_trials, var_trials, skew, kurt in cases:
         sr0_trib = expected_max_sharpe_benchmark(n_trials, var_trials)
         sr0_overfit = overfitlab.expected_max_sharpe(n_trials, var_trials)
+        sr0_holdout = holdout.expected_maximum_sharpe(n_trials, var_trials)
         sr0_scalar = _scalar_sr0(n_trials, var_trials)
         assert sr0_trib == pytest.approx(sr0_overfit, abs=1e-12)
+        assert sr0_trib == pytest.approx(sr0_holdout, abs=1e-12)
         assert sr0_trib == pytest.approx(sr0_scalar, abs=1e-12)
 
         psr_trib = probabilistic_sharpe_ratio(sr_hat, sr0_trib, n_obs, skewness=skew, kurtosis=kurt)
         psr_overfit = overfitlab.probabilistic_sharpe_ratio(
             sr_hat, n_obs, sr_benchmark=sr0_trib, skew=skew, kurtosis=kurt
         )
+        psr_holdout = holdout.probabilistic_sharpe_ratio(
+            sr_hat, n_obs, benchmark=sr0_trib, skewness=skew, kurtosis=kurt
+        )
         psr_scalar = _scalar_psr(sr_hat, sr0_trib, n_obs, skew, kurt)
         assert psr_trib == pytest.approx(psr_overfit, abs=1e-12)
+        assert psr_trib == pytest.approx(psr_holdout, abs=1e-12)
         assert psr_trib == pytest.approx(psr_scalar, abs=1e-12)
 
         dsr_trib = deflated_sharpe_ratio(
@@ -113,10 +120,19 @@ def test_dsr_parity_against_overfitlab_and_scalar_reference(tmp_path: Path) -> N
             skew=skew,
             kurtosis=kurt,
         )
+        dsr_holdout = holdout.deflated_sharpe_ratio(
+            sr_hat,
+            n_obs,
+            n_trials=n_trials,
+            trials_variance=var_trials,
+            skewness=skew,
+            kurtosis=kurt,
+        )
         assert dsr_trib.dsr == pytest.approx(dsr_overfit.dsr, abs=1e-12)
+        assert dsr_trib.dsr == pytest.approx(dsr_holdout, abs=1e-12)
         assert dsr_trib.sr0 == pytest.approx(dsr_overfit.sr0, abs=1e-12)
 
-    # End-to-end return matrix parity via trial log vs overfitlab.dsr_from_returns.
+    # End-to-end return matrix parity via trial log vs overfitlab & holdout.deflate_trials.
     rng = np.random.default_rng(77)
     mat = rng.normal(0.001, 0.015, size=(300, 12))
     mat[:, 5] += 0.003
@@ -134,12 +150,15 @@ def test_dsr_parity_against_overfitlab_and_scalar_reference(tmp_path: Path) -> N
     records = list_family(log_path, "parity")
     trib_res = deflated_sharpe_from_series(mat[:, 5], records, planned_trials=12)
     overfit_res = overfitlab.dsr_from_returns(mat, selected=5, n_trials=12)
+    holdout_res = holdout.deflate_trials(mat, selected=5, n_trials=12)
     assert trib_res.dsr == pytest.approx(overfit_res.dsr, abs=1e-12)
+    assert trib_res.dsr == pytest.approx(holdout_res.deflated, abs=1e-12)
     assert trib_res.sr0 == pytest.approx(overfit_res.sr0, abs=1e-12)
+    assert trib_res.sr0 == pytest.approx(holdout_res.expected_maximum, abs=1e-12)
 
 
 def test_pbo_parity_against_overfitlab_and_scalar_reference() -> None:
-    """PBO matches overfitlab.pbo_cscv (when T % S == 0) and scalar reference to 1e-12."""
+    """PBO matches overfitlab, holdout-backtest, and scalar CSCV reference to 1e-12."""
     rng = np.random.default_rng(55)
     # Matched divisibility T=160, S=16 -> overfitlab drops zero trailing rows.
     mat = rng.normal(0.0, 0.012, size=(160, 8))
@@ -147,16 +166,25 @@ def test_pbo_parity_against_overfitlab_and_scalar_reference() -> None:
 
     res_trib = compute_pbo(mat, n_slices=16)
     res_overfit = overfitlab.pbo_cscv(mat, n_partitions=16, metric="sharpe")
+    res_holdout = holdout.probability_of_backtest_overfitting(mat, n_blocks=16, metric="sharpe")
     assert res_trib.n_combinations == res_overfit.n_combinations
+    assert res_trib.n_combinations == res_holdout.n_partitions
     assert res_trib.pbo == pytest.approx(res_overfit.pbo, abs=1e-12)
+    assert res_trib.pbo == pytest.approx(res_holdout.pbo, abs=1e-12)
     np.testing.assert_allclose(res_trib.logits, res_overfit.logits, atol=1e-12)
+    np.testing.assert_allclose(res_trib.logits, res_holdout.logits, atol=1e-12)
 
-    # Non-divisible T=125, S=8 -> Tribunal matches scalar np.array_split exactly (DEV-007).
+    # Non-divisible T=125, S=8 -> Tribunal, holdout-backtest, and np.array_split agree (DEV-009).
     mat_odd = rng.normal(0.0, 0.015, size=(125, 6))
     res_odd = compute_pbo(mat_odd, n_slices=8)
+    res_holdout_odd = holdout.probability_of_backtest_overfitting(
+        mat_odd, n_blocks=8, metric="sharpe"
+    )
     pbo_scalar, logits_scalar = _scalar_cscv_pbo(mat_odd, n_slices=8)
     assert res_odd.pbo == pytest.approx(pbo_scalar, abs=1e-12)
+    assert res_odd.pbo == pytest.approx(res_holdout_odd.pbo, abs=1e-12)
     np.testing.assert_allclose(res_odd.logits, logits_scalar, atol=1e-12)
+    np.testing.assert_allclose(res_odd.logits, res_holdout_odd.logits, atol=1e-12)
 
 
 def test_pbo_strong_persistent_edge_below_010() -> None:

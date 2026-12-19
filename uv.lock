@@ -321,6 +321,18 @@ wheels = [
 ]
 
 [[package]]
+name = "holdout-backtest"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0b/67/b18c4449b0e34bf1d2265b2b289fe67a8da0161933347a38eedd0562b665/holdout_backtest-0.1.0.tar.gz", hash = "sha256:ef2823523a979eb1a3ab160e62baae3e7ebaf485998b391a23fcf6b4aadfe121", size = 265952, upload-time = "2026-10-27T05:57:20.2Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/da/a6/50535b87923d7c36be8643eb19ccb0481479fecf77b7e9382d48af984fe7/holdout_backtest-0.1.0-py3-none-any.whl", hash = "sha256:ceb3d8a1ecfb947dcf99d8fe74b5a448caaa13cbeb56574970854bdbec65031c", size = 141303, upload-time = "2026-10-27T05:57:18.772Z" },
+]
+
+[[package]]
 name = "hypothesis"
 version = "6.170.28"
 source = { registry = "https://pypi.org/simple" }
@@ -1451,6 +1463,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "holdout-backtest" },
     { name = "hypothesis" },
     { name = "mypy" },
     { name = "overfitlab" },
@@ -1474,6 +1487,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "holdout-backtest", specifier = ">=0.1.0" },
     { name = "hypothesis", specifier = ">=6.100.0" },
     { name = "mypy", specifier = ">=1.14.0" },
     { name = "overfitlab", specifier = ">=0.1.1" },
