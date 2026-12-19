@@ -105,3 +105,13 @@ both the original frozen result and the revised result must be reported.
 - Reason: `holdout` does not implement DSR or PBO; matched-definition cross-checking prevents false mismatches from boundary differences.
 - Dual-reporting plan: Both matched-setting parity (`<= 1e-12`) and divergent edge behavior (`T % S != 0`) are asserted in `tests/test_cross_checks.py`.
 - Approved by: recorded per PHASE2_SPEC.md section 7.3
+
+### DEV-008: Contract Amendment 3 (LEAK_TAXONOMY v2 and PHASE3_SPEC v1)
+
+- Date: 2026-12-19
+- Version / Tag: gate-2 (pre-Phase 3)
+- Affected artifact: docs/LEAK_TAXONOMY.md (v1 to v2) and docs/PHASE3_SPEC.md (v1)
+- Description: Defines the white-box pipeline contract (`build_features(raw, train_idx)`, `fit_predict(...)`, `availability_lag d`, determinism precondition), merges L1 and L8 into one seeded look-ahead detector with Probe A (target) and Probe B (input), fixes per-class low/medium/high intensity levels, labels deterministic-by-construction classes (L3, L5, L7), and enforces the dev/held-out split (30/70 by content hash) with frozen thresholds tagged `bench-thresholds-frozen`.
+- Reason: Eliminating ambiguity between L1 and L8 attribution and enforcing leak-free dev vs held-out benchmark tuning.
+- Dual-reporting plan: Benchmark reports list deterministic-by-construction classes separately from skill-gated detectors and evaluate pooled medium/high held-out recall against the frozen thresholds without modification.
+- Approved by: repository owner (Contract Amendment 3)
