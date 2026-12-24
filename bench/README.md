@@ -11,11 +11,14 @@ reproducible benchmark artifacts under `bench/results/`:
 
 ## Scope and Limitations
 
-This benchmark evaluates synthetic AR(1)+GARCH(1,1) tasks, four deterministic clean
-pipeline templates (`logistic`, `lightgbm`, `pca_ridge`, `many_lags_ridge`), and
+This benchmark evaluates synthetic AR(1)+GARCH(1,1) tasks, clean white-box
+pipeline templates (including hard-negative controls), stress pipelines, and
 parametric injectors for classes L1 through L8. It measures detector sensitivity and
 specificity on controlled synthetic injections only; real-code precision and recall on
-external repositories are measured separately in the Phase 4 empirical audit study.
+external repositories are measured separately in the Phase 6 empirical audit study.
+
+Documented non-goal: leakage already embedded in the raw data supplied to a pipeline is
+undetectable by input perturbation and is out of scope for perturbation-based checks.
 
 Classes `L3`, `L5`, and `L7` are labeled deterministic by construction because their
 inputs encode split overlap, selection logs, and constituent history directly from the

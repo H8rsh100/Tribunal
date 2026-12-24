@@ -127,13 +127,16 @@ both the original frozen result and the revised result must be reported.
   3. Noted two scope/convention notes: (a) `holdout.probability_of_backtest_overfitting` distributes remainder rows `T % S` across the leading blocks via `_block_bounds`, matching `numpy.array_split` in `tribunal.multiplicity.compute_pbo` (whereas `overfitlab.pbo_cscv` truncates trailing remainder rows); (b) `holdout.deflate_trials` computes trial Sharpe variance directly across input matrix columns without config deduplication or `N/2, N, 2N` sensitivity reporting.
 - Approved by: repository owner (PHASE3_SPEC.md Task 1)
 
-### DEV-009: Independent cross-check verification with holdout-backtest
+### DEV-010: Pre-freeze dev-tuning injector adjustment and addendum records
 
-- Date: 2026-12-19
-- Version / Tag: v0.1.0 (phase-3)
-- Affected artifact: pyproject.toml, uv.lock, tests/test_cross_checks.py (PHASE3_SPEC.md section 1)
-- Description:
-  1. Evaluated and added `holdout-backtest==0.1.0` (MIT License, Apache-2.0 compatible) as a dev dependency providing the typed `holdout` package in place of the unrelated `holdout==0.3.0` package recorded in DEV-007.
-  2. Verified `tribunal.multiplicity` parity to `1e-12` against `holdout.probabilistic_sharpe_ratio`, `holdout.expected_maximum_sharpe`, `holdout.deflated_sharpe_ratio`, `holdout.deflate_trials`, and `holdout.probability_of_backtest_overfitting` on both divisible (`T=160, S=16`) and non-divisible (`T=125, S=8`) return matrices.
-  3. Noted two scope/convention notes: (a) `holdout.probability_of_backtest_overfitting` distributes remainder rows `T % S` across the leading blocks via `_block_bounds`, matching `numpy.array_split` in `tribunal.multiplicity.compute_pbo` (whereas `overfitlab.pbo_cscv` truncates trailing remainder rows); (b) `holdout.deflate_trials` computes trial Sharpe variance directly across input matrix columns without config deduplication or `N/2, N, 2N` sensitivity reporting.
-- Approved by: repository owner (PHASE3_SPEC.md Task 1)
+- Date: 2026-12-24
+- Version / Tag: v0.1.0 (phase-3 dev, commit ea910e5)
+- Affected artifact: src/tribunal/bench/injectors.py (_L1InjectedPipeline, _L8InjectedPipeline)
+- Description: After observing the first dev benchmark cross-firing matrix, `_L1InjectedPipeline.build_features` and `_L8InjectedPipeline.build_features` were changed to normalize `target` and `ret` by sample standard deviations computed strictly over `train_idx` rather than the full `raw` series (`train + test`). No detector threshold or intensity level was altered to rescue recall.
+- Before cross-firing (n = 30 per class):
+  - `L8` row: `L8 = 30`, `L2 = 30` (`L8` unintentionally triggered `L2` on 30/30 runs due to full-series `std(ret)` normalization).
+  - `L1` row: `L1 = 30`, `L2 = 0`, `L8 = 0`.
+- After cross-firing (commit ea910e5, n = 30 per class):
+  - `L8` row: `L8 = 30`, `L2 = 0` (`L8` cross-firing into `L2` dropped from 30/30 to 0/30).
+  - `L1` row: `L1 = 30`, `L2 = 0`, `L8 = 0`; clean ANY FPR remained 1/276 (`0.0036`); pooled non-deterministic medium+high recall remained 100/100 (`1.0000`).
+- Approved by: recorded per PHASE3_ADDENDUM.md section 2.6 (Contract Amendment 4)
