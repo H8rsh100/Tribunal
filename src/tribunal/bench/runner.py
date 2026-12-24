@@ -543,14 +543,10 @@ def run_benchmark(
         else (
             max(1, math.ceil(600 / (len(part_tasks) * len(templates))))
             if partition == BenchPartition.HELD_OUT
-            else max(1, math.ceil(200 / (len(part_tasks) * len(templates))))
+            else 1
         )
     )
-    resolved_inj_limit = (
-        injected_task_limit
-        if injected_task_limit is not None
-        else (12 if partition == BenchPartition.HELD_OUT else 10)
-    )
+    resolved_inj_limit = injected_task_limit if injected_task_limit is not None else len(part_tasks)
     inj_tasks = part_tasks[: min(resolved_inj_limit, len(part_tasks))]
 
     base_cache: dict[str, BenchBundle] = {

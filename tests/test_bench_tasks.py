@@ -25,17 +25,24 @@ from tribunal.leakage import (
 
 
 def test_task_grid_has_deterministic_30_70_partition_and_required_dimensions() -> None:
-    """Task grid spans lengths, horizons, and signal=0.0 with deterministic 30/70 dev split."""
+    """Task grid spans >=300 tasks, lengths, horizons, signal=0.0, and preserves prior splits."""
     tasks_a = generate_task_grid()
     tasks_b = generate_task_grid()
     assert tasks_a == tasks_b
+    assert len(tasks_a) >= 300
 
     dev = [t for t in tasks_a if t.partition == BenchPartition.DEV]
     held_out = [t for t in tasks_a if t.partition == BenchPartition.HELD_OUT]
-    assert len(dev) >= 12
-    assert len(held_out) >= 35
+    assert len(dev) >= 80
+    assert len(held_out) >= 200
     dev_ratio = len(dev) / len(tasks_a)
     assert 0.20 <= dev_ratio <= 0.40
+
+    # Prior 72-task (replicates=4) task IDs must keep identical partition assignments.
+    legacy_tasks = generate_task_grid(replicates=4)
+    current_map = {t.task_id: t.partition for t in tasks_a}
+    for old_task in legacy_tasks:
+        assert current_map.get(old_task.task_id) == old_task.partition
 
     assert {t.length for t in tasks_a} == {750, 1500, 3000}
     assert {t.horizon for t in tasks_a} == {1, 5}

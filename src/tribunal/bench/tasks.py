@@ -87,7 +87,7 @@ def generate_task_grid(
     lengths: tuple[int, ...] = (750, 1500, 3000),
     horizons: tuple[int, ...] = (1, 5),
     signals: tuple[float, ...] = (0.0, 0.15, 0.35),
-    replicates: int = 4,
+    replicates: int = 18,
     ar1: float = 0.28,
 ) -> tuple[SyntheticTaskSpec, ...]:
     """Generate the canonical benchmark task grid partitioned 30/70 into dev and held_out."""
