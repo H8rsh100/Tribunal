@@ -1,5 +1,10 @@
 """Benchmark tasks, clean baseline pipelines, injectors, and evaluation runner."""
 
+from tribunal.bench.hard_cases import (
+    HARD_NEGATIVE_NAMES,
+    build_hard_negative_bundle,
+    build_hard_negative_pipeline,
+)
 from tribunal.bench.injectors import inject_leakage
 from tribunal.bench.pipelines import CLEAN_TEMPLATE_NAMES, build_clean_pipeline
 from tribunal.bench.runner import (
@@ -27,6 +32,7 @@ __all__: list[str] = [
     "BENCH_ALL_CLASSES",
     "CLEAN_TEMPLATE_NAMES",
     "DETERMINISTIC_BY_CONSTRUCTION_CLASSES",
+    "HARD_NEGATIVE_NAMES",
     "INJECTION_INTENSITIES",
     "BenchBundle",
     "BenchIntensity",
@@ -38,6 +44,8 @@ __all__: list[str] = [
     "InjectedBundle",
     "SyntheticTaskSpec",
     "build_clean_pipeline",
+    "build_hard_negative_bundle",
+    "build_hard_negative_pipeline",
     "generate_synthetic_dataset",
     "generate_task_grid",
     "inject_leakage",

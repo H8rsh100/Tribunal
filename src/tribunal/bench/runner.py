@@ -10,8 +10,9 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
+from tribunal.bench.hard_cases import HARD_NEGATIVE_NAMES, build_hard_negative_bundle
 from tribunal.bench.injectors import inject_leakage
 from tribunal.bench.pipelines import CLEAN_TEMPLATE_NAMES, build_clean_pipeline
 from tribunal.bench.tasks import (
@@ -85,7 +86,7 @@ class DetectorThresholds(BaseModel):
     l2_perturbation_scale: float = 5.0
     l2_min_affected_train_fraction: float = 0.08
     l4_nn_quantile: float = 0.005
-    l4_distance_scale: float = 0.75
+    l4_distance_scale: float = 0.45
     l4_min_near_dup_fraction: float = 0.03
     l4_min_near_dup_count: int = 3
     l5_max_overlapping_trials: int = 1
@@ -121,6 +122,8 @@ class BenchRunRecord(BaseModel):
     partition: BenchPartition
     task_id: str
     template: str
+    case_kind: str = "clean_template"
+    case_label: str | None = None
     horizon: int
     length: int
     signal: float
@@ -141,10 +144,12 @@ class BenchSummary(BaseModel):
     thresholds_hash: str
     thresholds: DetectorThresholds
     clean_count: int
+    hard_negative_count: int = 0
     injected_count: int
     deterministic_by_construction_classes: tuple[str, ...]
     clean_fpr_per_detector: dict[str, JsonValue]
     overall_clean_any_fpr: dict[str, JsonValue]
+    hard_negative_fpr: dict[str, JsonValue] = Field(default_factory=dict)
     per_class_intensity: dict[str, JsonValue]
     pooled_non_deterministic_med_high: dict[str, JsonValue]
     confusion_matrix: dict[str, dict[str, int]]
@@ -243,6 +248,8 @@ def _evaluate_bundle(
     run_id: str,
     partition: BenchPartition,
     template_name: str,
+    case_kind: str,
+    case_label: str | None,
     bundle: InjectedBundle,
     thresholds: DetectorThresholds,
     seed: int,
@@ -344,6 +351,8 @@ def _evaluate_bundle(
         partition=partition,
         task_id=bundle.task.task_id,
         template=template_name,
+        case_kind=case_kind,
+        case_label=case_label,
         horizon=bundle.horizon,
         length=bundle.task.length,
         signal=bundle.task.signal,
@@ -372,14 +381,15 @@ def _render_markdown_table(summary: BenchSummary) -> str:
     lines: list[str] = [
         f"# Tribunal Leakage Benchmark Report ({summary.partition.value})",
         "",
-        "Synthetic tasks and injectors only. Real-code precision is tested in the audit study.",
+        "Synthetic tasks and injectors only. Real-code precision is measured in Phase 6.",
         "",
         f"- Thresholds SHA-256: `{summary.thresholds_hash}`",
-        f"- Clean control runs: `{summary.clean_count}`",
+        f"- Clean control runs (including hard negatives): `{summary.clean_count}`",
+        f"- Hard-negative subset runs: `{summary.hard_negative_count}`",
         f"- Injected runs: `{summary.injected_count}`",
         f"- Deterministic classes: `{', '.join(summary.deterministic_by_construction_classes)}`",
         "",
-        "## Clean Control False-Positive Rate",
+        "## Clean Control False-Positive Rate (All Clean Controls)",
         "",
         "| Detector | FP / n | FPR | Wilson 95% CI |",
         "|---|---:|---:|---:|",
@@ -396,6 +406,31 @@ def _render_markdown_table(summary: BenchSummary) -> str:
         f"| ANY | {overall['count']} / {overall['total']} | {overall['rate']:.4f} "
         f"| [{overall['ci_low']:.4f}, {overall['ci_high']:.4f}] |"
     )
+
+    lines.extend(
+        [
+            "",
+            "## Hard-Negative Clean Control False-Positive Rate",
+            "",
+            "| Case | FP / n | ANY FPR | Wilson 95% CI |",
+            "|---|---:|---:|---:|",
+        ]
+    )
+    by_case = summary.hard_negative_fpr.get("by_case", {})
+    if isinstance(by_case, dict):
+        for name in HARD_NEGATIVE_NAMES:
+            hn_row = by_case.get(name)
+            if isinstance(hn_row, dict):
+                lines.append(
+                    f"| {name} | {hn_row['count']} / {hn_row['total']} | {hn_row['rate']:.4f} "
+                    f"| [{hn_row['ci_low']:.4f}, {hn_row['ci_high']:.4f}] |"
+                )
+    hn_any = summary.hard_negative_fpr.get("overall_any")
+    if isinstance(hn_any, dict):
+        lines.append(
+            f"| ANY (all N1-N6) | {hn_any['count']} / {hn_any['total']} | {hn_any['rate']:.4f} "
+            f"| [{hn_any['ci_low']:.4f}, {hn_any['ci_high']:.4f}] |"
+        )
 
     lines.extend(
         [
@@ -452,8 +487,9 @@ def _aggregate_summary(
     thresholds: DetectorThresholds,
     records: Sequence[BenchRunRecord],
 ) -> BenchSummary:
-    clean_recs = [r for r in records if r.injected_class is None]
-    inj_recs = [r for r in records if r.injected_class is not None]
+    clean_recs = [r for r in records if r.case_kind in ("clean_template", "hard_negative")]
+    hn_recs = [r for r in records if r.case_kind == "hard_negative"]
+    inj_recs = [r for r in records if r.case_kind == "injected"]
 
     clean_fpr: dict[str, JsonValue] = {}
     for cls in BENCH_ALL_CLASSES:
@@ -461,6 +497,22 @@ def _aggregate_summary(
         clean_fpr[cls.value] = _format_rate_entry(fp, len(clean_recs))
     any_fp = sum(1 for r in clean_recs if r.clean_false_positive)
     overall_clean_any = _format_rate_entry(any_fp, len(clean_recs))
+
+    hn_by_case: dict[str, JsonValue] = {}
+    for name in HARD_NEGATIVE_NAMES:
+        subset = [r for r in hn_recs if r.case_label == name]
+        hn_fp = sum(1 for r in subset if r.clean_false_positive)
+        hn_by_case[name] = _format_rate_entry(hn_fp, len(subset))
+    hn_by_det: dict[str, JsonValue] = {}
+    for cls in BENCH_ALL_CLASSES:
+        hn_det_fp = sum(1 for r in hn_recs if cls in r.detected_classes)
+        hn_by_det[cls.value] = _format_rate_entry(hn_det_fp, len(hn_recs))
+    hn_any_fp = sum(1 for r in hn_recs if r.clean_false_positive)
+    hard_negative_fpr: dict[str, JsonValue] = {
+        "by_case": hn_by_case,
+        "per_detector": hn_by_det,
+        "overall_any": _format_rate_entry(hn_any_fp, len(hn_recs)),
+    }
 
     per_class_intensity: dict[str, JsonValue] = {}
     pooled_tp = 0
@@ -500,12 +552,14 @@ def _aggregate_summary(
         thresholds_hash=f"sha256:{thresholds.canonical_hash()}",
         thresholds=thresholds,
         clean_count=len(clean_recs),
+        hard_negative_count=len(hn_recs),
         injected_count=len(inj_recs),
         deterministic_by_construction_classes=tuple(
             c.value for c in DETERMINISTIC_BY_CONSTRUCTION_CLASSES
         ),
         clean_fpr_per_detector=clean_fpr,
         overall_clean_any_fpr=overall_clean_any,
+        hard_negative_fpr=hard_negative_fpr,
         per_class_intensity=per_class_intensity,
         pooled_non_deterministic_med_high=pooled_summary,
         confusion_matrix=confusion,
@@ -518,6 +572,8 @@ class _WorkItem:
     partition: BenchPartition
     task: SyntheticTaskSpec
     template_name: str
+    case_kind: str
+    case_label: str | None
     rep_idx: int
     leak_class: LeakClass | None
     intensity: BenchIntensity
@@ -533,19 +589,26 @@ def _execute_work_item(item: _WorkItem) -> BenchRunRecord:
     if base is None:
         base = generate_synthetic_dataset(item.task)
         _WORKER_BASE_CACHE[item.task.task_id] = base
-    clean_bundle = _make_clean_fold_variant(base, item.rep_idx) if item.leak_class is None else base
-    pipe = build_clean_pipeline(item.template_name, horizon=item.task.horizon, seed=item.seed)
-    bundle = inject_leakage(
-        clean_bundle,
-        pipe,
-        leak_class=item.leak_class,
-        intensity=item.intensity,
-        seed=item.seed,
-    )
+    if item.case_kind == "hard_negative" and item.case_label is not None:
+        bundle = build_hard_negative_bundle(base, item.case_label, seed=item.seed)
+    else:
+        clean_bundle = (
+            _make_clean_fold_variant(base, item.rep_idx) if item.leak_class is None else base
+        )
+        pipe = build_clean_pipeline(item.template_name, horizon=item.task.horizon, seed=item.seed)
+        bundle = inject_leakage(
+            clean_bundle,
+            pipe,
+            leak_class=item.leak_class,
+            intensity=item.intensity,
+            seed=item.seed,
+        )
     return _evaluate_bundle(
         run_id=item.run_id,
         partition=item.partition,
         template_name=item.template_name,
+        case_kind=item.case_kind,
+        case_label=item.case_label,
         bundle=bundle,
         thresholds=item.thresholds,
         seed=item.seed,
@@ -563,6 +626,7 @@ def run_benchmark(
     templates_override: Sequence[str] | None = None,
     clean_reps: int | None = None,
     injected_task_limit: int | None = None,
+    hard_negative_task_limit: int | None = None,
     workers: int = 1,
 ) -> BenchSummary:
     """Execute synthetic leakage benchmark on dev or locked held_out partition."""
@@ -604,6 +668,10 @@ def run_benchmark(
     )
     resolved_inj_limit = injected_task_limit if injected_task_limit is not None else len(part_tasks)
     inj_tasks = part_tasks[: min(resolved_inj_limit, len(part_tasks))]
+    resolved_hn_limit = (
+        hard_negative_task_limit if hard_negative_task_limit is not None else len(part_tasks)
+    )
+    hn_tasks = part_tasks[: min(resolved_hn_limit, len(part_tasks))]
 
     work_items: list[_WorkItem] = []
     for rep_idx in range(resolved_clean_reps):
@@ -617,6 +685,8 @@ def run_benchmark(
                         partition=partition,
                         task=task,
                         template_name=tmpl,
+                        case_kind="clean_template",
+                        case_label=tmpl,
                         rep_idx=rep_idx,
                         leak_class=None,
                         intensity=BenchIntensity.CLEAN,
@@ -624,6 +694,26 @@ def run_benchmark(
                         seed=run_seed,
                     )
                 )
+
+    for task in hn_tasks:
+        for hn_idx, hn_name in enumerate(HARD_NEGATIVE_NAMES):
+            run_seed = int(task.seed ^ ((hn_idx + 1) * 3001))
+            run_id = f"hard_neg_{hn_name}_{task.task_id}"
+            work_items.append(
+                _WorkItem(
+                    run_id=run_id,
+                    partition=partition,
+                    task=task,
+                    template_name=hn_name,
+                    case_kind="hard_negative",
+                    case_label=hn_name,
+                    rep_idx=0,
+                    leak_class=None,
+                    intensity=BenchIntensity.CLEAN,
+                    thresholds=thresholds,
+                    seed=run_seed,
+                )
+            )
 
     for task_idx, task in enumerate(inj_tasks):
         tmpl = templates[task_idx % len(templates)]
@@ -637,6 +727,8 @@ def run_benchmark(
                         partition=partition,
                         task=task,
                         template_name=tmpl,
+                        case_kind="injected",
+                        case_label=f"{cls.value}_{inten.value}",
                         rep_idx=0,
                         leak_class=cls,
                         intensity=inten,

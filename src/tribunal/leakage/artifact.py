@@ -207,7 +207,7 @@ def detect_cross_split_duplicates(
     *,
     feature_cols: Sequence[str] | None = None,
     nn_quantile: float = 0.005,
-    distance_scale: float = 0.75,
+    distance_scale: float = 0.45,
     min_near_dup_fraction: float = 0.03,
     min_near_dup_count: int = 3,
     seed: int = 0,

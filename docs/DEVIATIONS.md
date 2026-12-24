@@ -140,3 +140,13 @@ both the original frozen result and the revised result must be reported.
   - `L8` row: `L8 = 30`, `L2 = 0` (`L8` cross-firing into `L2` dropped from 30/30 to 0/30).
   - `L1` row: `L1 = 30`, `L2 = 0`, `L8 = 0`; clean ANY FPR remained 1/276 (`0.0036`); pooled non-deterministic medium+high recall remained 100/100 (`1.0000`).
 - Approved by: recorded per PHASE3_ADDENDUM.md section 2.6 (Contract Amendment 4)
+
+### DEV-011: Detector fixes triggered by Section 2.2 sampling and Section 2.3 hard negatives
+
+- Date: 2026-12-24
+- Version / Tag: v0.1.0 (phase-3b hardening, dev set only)
+- Affected artifact: src/tribunal/leakage/whitebox.py (detect_lookahead), src/tribunal/leakage/artifact.py (detect_cross_split_duplicates), src/tribunal/bench/runner.py (DetectorThresholds)
+- Description:
+  1. Look-ahead uniform time sampling fix (`whitebox.py`): When Section 2.2 added uniform sampling across `[0, n_rows)`, `detect_lookahead` initially masked perturbations using `~train_mask`. On expanding `WalkForwardSplitter` folds, prior-fold embargo gaps (`idx <= max(train_idx)` excluded from `train_indices`) lay inside `[0, max(train_idx)]` and entered causal lags and rolling windows of later training rows, shifting train-fitted `StandardScaler` statistics (`17/25` false Probe B hits on `logistic`, `pca_ridge`, and `many_lags_ridge`). Updated `detect_lookahead` so sampled indices `t <= max(train_idx)` perturb only strictly post-training rows `s > max(train_idx)`, preserving full `s > t - d` perturbation for all test and gap indices `t > max(train_idx)`.
+  2. Cross-split duplicate scale tightening (`artifact.py`, `runner.py`): Across the full 582-run dev hard-negative sweep (`N1` through `N6` on all 97 dev tasks), `L4` with `distance_scale=0.75` false-fired on `6/97` `L=1500` runs of `N6` (periodic calendar harmonics repeated after `LCM(5, 21, 252) = 1260` across the `L=1500` train/test boundary, leaving zero difference on 6 of 8 coordinates). Tightened `distance_scale` on dev from `0.75` to `0.45`, reducing `N6` false positives on dev from `6/97` (`6.19%`) to `0/97` (`0/582` overall hard-negative FPR across all 8 detectors), with dev `L4` recall measured at `54/97` (`low`), `96/97` (`medium`), and `97/97` (`high`).
+- Approved by: recorded per PHASE3_ADDENDUM.md section 2.3 (Contract Amendment 4)
