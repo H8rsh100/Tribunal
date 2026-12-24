@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
@@ -24,40 +26,122 @@ from tribunal.leakage.models import (
 from tribunal.spec import JsonValue
 
 
-def _perturb_rows(
+@dataclass(frozen=True, slots=True)
+class _ColumnCache:
+    name: str
+    is_float: bool
+    is_integer: bool
+    null_mask: NDArray[np.bool_] | None
+    float_arr: NDArray[np.float64] | None
+    int_arr: NDArray[np.int64] | None
+    scale: float
+    str_vals: list[object] | None
+
+
+def _prepare_column_cache(raw: pl.DataFrame, cols: Sequence[str]) -> tuple[_ColumnCache, ...]:
+    caches: list[_ColumnCache] = []
+    for col in cols:
+        series = raw.get_column(col)
+        has_nulls = series.null_count() > 0
+        null_mask = series.is_null().to_numpy() if has_nulls else None
+        if series.dtype.is_float():
+            arr = series.fill_null(0.0).to_numpy().astype(np.float64, copy=False)
+            finite = arr[np.isfinite(arr)]
+            col_scale = max(float(np.std(finite)) if finite.size > 0 else 1.0, 1.0)
+            caches.append(
+                _ColumnCache(
+                    name=col,
+                    is_float=True,
+                    is_integer=False,
+                    null_mask=null_mask,
+                    float_arr=arr,
+                    int_arr=None,
+                    scale=col_scale,
+                    str_vals=None,
+                )
+            )
+        elif series.dtype.is_integer():
+            arr_i = series.fill_null(0).to_numpy().astype(np.int64, copy=False)
+            caches.append(
+                _ColumnCache(
+                    name=col,
+                    is_float=False,
+                    is_integer=True,
+                    null_mask=null_mask,
+                    float_arr=None,
+                    int_arr=arr_i,
+                    scale=1.0,
+                    str_vals=None,
+                )
+            )
+        else:
+            caches.append(
+                _ColumnCache(
+                    name=col,
+                    is_float=False,
+                    is_integer=False,
+                    null_mask=null_mask,
+                    float_arr=None,
+                    int_arr=None,
+                    scale=1.0,
+                    str_vals=series.to_list(),
+                )
+            )
+    return tuple(caches)
+
+
+def _perturb_cached(
     raw: pl.DataFrame,
-    cols: Sequence[str],
+    caches: Sequence[_ColumnCache],
     row_indices: NDArray[np.intp],
     rng: np.random.Generator,
     scale: float,
     shift_bias: float = 1.0,
 ) -> pl.DataFrame:
-    """Return a copy of ``raw`` with ``cols`` perturbed strictly at ``row_indices``."""
     if row_indices.size == 0:
         return raw.clone()
 
+    pert_mask: NDArray[np.bool_] | None = None
     updated_cols: list[pl.Series] = []
-    for col in cols:
-        series = raw.get_column(col)
-        if series.dtype.is_float():
-            arr = series.fill_null(0.0).to_numpy().astype(np.float64, copy=True)
-            finite = arr[np.isfinite(arr)]
-            col_scale = max(float(np.std(finite)) if finite.size > 0 else 1.0, 1.0)
+    for entry in caches:
+        if entry.is_float and entry.float_arr is not None:
+            arr = entry.float_arr.copy()
             noise = rng.normal(0.0, 1.0, size=row_indices.size)
-            delta = col_scale * (scale * shift_bias + noise)
-            delta = np.where(np.abs(delta) < col_scale * 0.25, col_scale * 0.5 * shift_bias, delta)
+            delta = entry.scale * (scale * shift_bias + noise)
+            delta = np.where(
+                np.abs(delta) < entry.scale * 0.25,
+                entry.scale * 0.5 * shift_bias,
+                delta,
+            )
             arr[row_indices] = np.nan_to_num(arr[row_indices], nan=0.0) + delta
-            updated_cols.append(pl.Series(col, arr))
-        elif series.dtype.is_integer():
-            arr_i = series.fill_null(0).to_numpy().astype(np.int64, copy=True)
+            if entry.null_mask is not None:
+                if pert_mask is None:
+                    pert_mask = np.zeros(raw.height, dtype=np.bool_)
+                    pert_mask[row_indices] = True
+                keep_null = entry.null_mask & (~pert_mask)
+                if np.any(keep_null):
+                    arr[keep_null] = np.nan
+            s = pl.Series(entry.name, arr)
+            if entry.null_mask is not None and pert_mask is not None:
+                keep_null = entry.null_mask & (~pert_mask)
+                if np.any(keep_null):
+                    s = s.cast(pl.Float64)
+                    out_list: list[float | None] = [
+                        None if kn else float(v) for v, kn in zip(arr, keep_null, strict=True)
+                    ]
+                    s = pl.Series(entry.name, out_list, dtype=pl.Float64)
+            updated_cols.append(s)
+        elif entry.is_integer and entry.int_arr is not None:
+            arr_i = entry.int_arr.copy()
             delta_i = np.maximum(1, np.abs(arr_i[row_indices])) + int(max(1.0, scale))
             arr_i[row_indices] = arr_i[row_indices] + delta_i
-            updated_cols.append(pl.Series(col, arr_i))
+            updated_cols.append(pl.Series(entry.name, arr_i))
         else:
-            vals = series.to_list()
+            assert entry.str_vals is not None
+            vals = list(entry.str_vals)
             for idx in row_indices:
                 vals[int(idx)] = f"__perturbed_{int(rng.integers(1, 1_000_000))}"
-            updated_cols.append(pl.Series(col, vals))
+            updated_cols.append(pl.Series(entry.name, vals))
 
     return raw.with_columns(updated_cols)
 
@@ -77,7 +161,48 @@ def _diff_on_rows(
     if idx_arr.size == 0:
         return 0.0, 0, []
 
-    row_changed = np.zeros(idx_arr.size, dtype=np.bool_)
+    if idx_arr.size == 1:
+        row_pos = int(idx_arr[0])
+        base_slice = base.slice(row_pos, 1)
+        pert_slice = perturbed.slice(row_pos, 1)
+        idx_local = np.array([0], dtype=np.intp)
+        return _diff_slices(base_slice, pert_slice, idx_local, tol=tol)
+
+    return _diff_slices(base, perturbed, idx_arr, tol=tol)
+
+
+def _diff_slices(
+    base: pl.DataFrame,
+    perturbed: pl.DataFrame,
+    idx_arr: NDArray[np.intp],
+    *,
+    tol: float,
+) -> tuple[float, int, list[str]]:
+    all_num = all(dt.is_float() or dt.is_integer() for dt in base.dtypes)
+    if (
+        all_num
+        and base.dtypes == perturbed.dtypes
+        and sum(base.null_count().row(0)) == 0
+        and sum(perturbed.null_count().row(0)) == 0
+    ):
+        mat_a = base.to_numpy().astype(np.float64, copy=False)[idx_arr]
+        mat_b = perturbed.to_numpy().astype(np.float64, copy=False)[idx_arr]
+        nan_a = np.isnan(mat_a)
+        nan_b = np.isnan(mat_b)
+        mismatch = nan_a != nan_b
+        both_num = (~nan_a) & (~nan_b)
+        diffs = np.zeros_like(mat_a)
+        diffs[both_num] = np.abs(mat_a[both_num] - mat_b[both_num])
+        exceeded = mismatch | (both_num & (diffs > tol))
+        if not np.any(exceeded):
+            return float(np.max(diffs[both_num])) if np.any(both_num) else 0.0, 0, []
+        row_changed = int(np.sum(np.any(exceeded, axis=1)))
+        col_mask = np.any(exceeded, axis=0)
+        triggered = [col for col, hit in zip(base.columns, col_mask, strict=True) if hit]
+        worst = float(np.max(diffs[both_num])) if np.any(both_num) else float("inf")
+        return worst, row_changed, triggered
+
+    row_changed_b = np.zeros(idx_arr.size, dtype=np.bool_)
     triggered_cols: list[str] = []
     worst_diff = 0.0
 
@@ -89,19 +214,19 @@ def _diff_on_rows(
             arr_b = s_b.fill_null(0.0).to_numpy().astype(np.float64, copy=False)[idx_arr]
             null_a = s_a.is_null().to_numpy()[idx_arr]
             null_b = s_b.is_null().to_numpy()[idx_arr]
-            nan_a = np.isnan(arr_a)
-            nan_b = np.isnan(arr_b)
-            mismatch = (null_a != null_b) | (nan_a != nan_b)
-            both_num = (~mismatch) & (~nan_a) & (~null_a)
+            nan_a_col = np.isnan(arr_a)
+            nan_b_col = np.isnan(arr_b)
+            col_mismatch = (null_a != null_b) | (nan_a_col != nan_b_col)
+            both_num_col = (~col_mismatch) & (~nan_a_col) & (~null_a)
             col_max = 0.0
-            if np.any(both_num):
-                diffs = np.abs(arr_a[both_num] - arr_b[both_num])
-                col_max = float(np.max(diffs))
+            if np.any(both_num_col):
+                col_diffs = np.abs(arr_a[both_num_col] - arr_b[both_num_col])
+                col_max = float(np.max(col_diffs))
                 num_changed = np.zeros(idx_arr.size, dtype=np.bool_)
-                num_changed[both_num] = diffs > tol
-                mismatch = mismatch | num_changed
-            if np.any(mismatch):
-                row_changed = row_changed | mismatch
+                num_changed[both_num_col] = col_diffs > tol
+                col_mismatch = col_mismatch | num_changed
+            if np.any(col_mismatch):
+                row_changed_b = row_changed_b | col_mismatch
                 triggered_cols.append(col)
                 worst_diff = max(worst_diff, float("inf") if np.any(null_a != null_b) else col_max)
         else:
@@ -110,13 +235,13 @@ def _diff_on_rows(
             col_hit = False
             for pos, row_idx in enumerate(idx_arr):
                 if vals_a[int(row_idx)] != vals_b[int(row_idx)]:
-                    row_changed[pos] = True
+                    row_changed_b[pos] = True
                     col_hit = True
             if col_hit:
                 triggered_cols.append(col)
                 worst_diff = max(worst_diff, 1.0)
 
-    return worst_diff, int(np.sum(row_changed)), triggered_cols
+    return worst_diff, int(np.sum(row_changed_b)), triggered_cols
 
 
 def _ensure_deterministic(
@@ -159,15 +284,69 @@ def _undetectable_outcome(
     )
 
 
+def _sample_lookahead_times(
+    *,
+    n_rows: int,
+    test_t: tuple[int, ...],
+    k_samples: int,
+    test_sample_fraction: float,
+    rng: np.random.Generator,
+) -> tuple[list[int], list[int], list[int], bool, bool]:
+    """Select >= test_sample_fraction from test_idx (including start/end) plus uniform rest."""
+    test_unique = sorted(set(test_t))
+    if not test_unique:
+        return [], [], [], False, False
+
+    fold_start = test_unique[0]
+    fold_end = test_unique[-1]
+    target_total = min(k_samples, n_rows)
+    desired_test = min(len(test_unique), max(1, math.ceil(target_total * test_sample_fraction)))
+
+    chosen_test: set[int] = set()
+    if desired_test >= 1:
+        chosen_test.add(fold_start)
+    if desired_test >= 2 and fold_end != fold_start:
+        chosen_test.add(fold_end)
+
+    if len(chosen_test) < desired_test:
+        rem_test = [t for t in test_unique if t not in chosen_test]
+        need = desired_test - len(chosen_test)
+        if rem_test:
+            picked = rng.choice(len(rem_test), size=min(need, len(rem_test)), replace=False)
+            for idx in picked:
+                chosen_test.add(rem_test[int(idx)])
+
+    remaining_budget = target_total - len(chosen_test)
+    chosen_uniform: set[int] = set()
+    if remaining_budget > 0:
+        pool = [i for i in range(n_rows) if i not in chosen_test]
+        if pool:
+            picked_u = rng.choice(len(pool), size=min(remaining_budget, len(pool)), replace=False)
+            for idx in picked_u:
+                chosen_uniform.add(pool[int(idx)])
+
+    sampled_test_sorted = sorted(chosen_test)
+    sampled_uniform_sorted = sorted(chosen_uniform)
+    combined = sorted(chosen_test | chosen_uniform)
+    return (
+        combined,
+        sampled_test_sorted,
+        sampled_uniform_sorted,
+        fold_start in chosen_test,
+        fold_end in chosen_test,
+    )
+
+
 def detect_lookahead(
     pipeline: WhiteBoxPipeline,
     raw: pl.DataFrame,
     train_idx: Sequence[int],
     test_idx: Sequence[int],
     *,
-    k_samples: int = 10,
+    k_samples: int = 50,
     tol: float = 1e-9,
     perturbation_scale: float = 5.0,
+    test_sample_fraction: float = 0.5,
     seed: int = 0,
     determinism_result: DeterminismCheckResult | None = None,
     base_features: pl.DataFrame | None = None,
@@ -176,11 +355,15 @@ def detect_lookahead(
     if k_samples < 1:
         msg = f"k_samples must be at least 1, got {k_samples}."
         raise ValueError(msg)
+    if not (0.5 <= test_sample_fraction <= 1.0):
+        msg = f"test_sample_fraction must satisfy 0.5 <= frac <= 1.0, got {test_sample_fraction}."
+        raise ValueError(msg)
 
     params: dict[str, JsonValue] = {
         "k_samples": k_samples,
         "tol": tol,
         "perturbation_scale": perturbation_scale,
+        "test_sample_fraction": test_sample_fraction,
     }
     train_t, test_t = validate_pipeline_inputs(pipeline.spec, raw, train_idx, test_idx)
     det = _ensure_deterministic(
@@ -220,15 +403,15 @@ def detect_lookahead(
             )
 
     n_rows = raw.height
-    lag = pipeline.spec.availability_lag
-    candidate_times = sorted(
-        {
-            t
-            for t in test_t
-            if (max(0, t - lag + 1) < n_rows) or (min(t, max(0, t - lag + 1)) < n_rows)
-        }
+    rng = np.random.default_rng(seed)
+    sampled_times, sampled_test, sampled_uniform, has_start, has_end = _sample_lookahead_times(
+        n_rows=n_rows,
+        test_t=test_t,
+        k_samples=k_samples,
+        test_sample_fraction=test_sample_fraction,
+        rng=rng,
     )
-    if not candidate_times:
+    if not sampled_times:
         return _undetectable_outcome(
             detector_id="L1_L8",
             leak_class=LeakClass.L1_L8,
@@ -238,10 +421,15 @@ def detect_lookahead(
             seed=seed,
         )
 
-    rng = np.random.default_rng(seed)
-    sample_count = min(k_samples, len(candidate_times))
-    chosen_pos = rng.choice(len(candidate_times), size=sample_count, replace=False)
-    sampled_times = sorted(candidate_times[int(p)] for p in chosen_pos)
+    lag = pipeline.spec.availability_lag
+    max_train = max(train_t)
+    train_mask = np.zeros(n_rows, dtype=np.bool_)
+    train_mask[np.asarray(train_t, dtype=np.intp)] = True
+
+    target_cols = (pipeline.spec.target_col,)
+    input_cols = tuple(c for c in pipeline.spec.feature_input_cols if c != pipeline.spec.target_col)
+    target_cache = _prepare_column_cache(raw, target_cols)
+    input_cache = _prepare_column_cache(raw, input_cols) if input_cols else ()
 
     probe_a_hits = 0
     probe_b_hits = 0
@@ -250,15 +438,15 @@ def detect_lookahead(
     probe_a_cols: set[str] = set()
     probe_b_cols: set[str] = set()
 
-    target_cols = (pipeline.spec.target_col,)
-    input_cols = tuple(c for c in pipeline.spec.feature_input_cols if c != pipeline.spec.target_col)
-
     for t in sampled_times:
-        # Probe A: target values at time t (never realized until t + horizon) and beyond.
-        start_a = min(t, max(0, t - lag + 1))
-        rows_a = np.arange(start_a, n_rows, dtype=np.intp)
+        # When t lies within the training span (<= max_train), perturb only post-training
+        # rows (> max_train) so causal windows over prior-fold embargo holes do not shift scalers.
+        raw_start_a = min(t, max(0, t - lag + 1))
+        start_a = max(raw_start_a, max_train + 1) if t <= max_train else raw_start_a
+        rows_a_all = np.arange(start_a, n_rows, dtype=np.intp)
+        rows_a = rows_a_all[~train_mask[rows_a_all]]
         if rows_a.size > 0:
-            raw_a = _perturb_rows(raw, target_cols, rows_a, rng, perturbation_scale, shift_bias=1.0)
+            raw_a = _perturb_cached(raw, target_cache, rows_a, rng, perturbation_scale, 1.0)
             feat_a = pipeline.build_features(raw_a, train_t)
             diff_a, changed_a, cols_a = _diff_on_rows(feat_base, feat_a, (t,), tol=tol)
             probe_a_max_diff = max(probe_a_max_diff, diff_a)
@@ -266,11 +454,12 @@ def detect_lookahead(
                 probe_a_hits += 1
                 probe_a_cols.update(cols_a)
 
-        # Probe B: exogenous/input values strictly inside forbidden region s > t - d.
-        start_b = max(0, t - lag + 1)
-        rows_b = np.arange(start_b, n_rows, dtype=np.intp)
-        if rows_b.size > 0 and input_cols:
-            raw_b = _perturb_rows(raw, input_cols, rows_b, rng, perturbation_scale, shift_bias=1.0)
+        raw_start_b = max(0, t - lag + 1)
+        start_b = max(raw_start_b, max_train + 1) if t <= max_train else raw_start_b
+        rows_b_all = np.arange(start_b, n_rows, dtype=np.intp)
+        rows_b = rows_b_all[~train_mask[rows_b_all]]
+        if rows_b.size > 0 and input_cache:
+            raw_b = _perturb_cached(raw, input_cache, rows_b, rng, perturbation_scale, 1.0)
             feat_b = pipeline.build_features(raw_b, train_t)
             diff_b, changed_b, cols_b = _diff_on_rows(feat_base, feat_b, (t,), tol=tol)
             probe_b_max_diff = max(probe_b_max_diff, diff_b)
@@ -307,6 +496,10 @@ def detect_lookahead(
         attributed_classes=tuple(attributed),
         evidence={
             "sampled_index_count": len(sampled_times),
+            "sampled_test_count": len(sampled_test),
+            "sampled_uniform_count": len(sampled_uniform),
+            "fold_start_sampled": has_start,
+            "fold_end_sampled": has_end,
             "sampled_indices": list(sampled_times),
             "availability_lag": lag,
             "probe_a_hits": probe_a_hits,
@@ -327,10 +520,10 @@ def detect_full_data_preprocessing(
     train_idx: Sequence[int],
     test_idx: Sequence[int],
     *,
-    k_perturbations: int = 6,
+    k_perturbations: int = 20,
     tol: float = 1e-9,
     perturbation_scale: float = 5.0,
-    min_affected_train_fraction: float = 0.10,
+    min_affected_train_fraction: float = 0.08,
     seed: int = 0,
     determinism_result: DeterminismCheckResult | None = None,
     base_features: pl.DataFrame | None = None,
@@ -386,7 +579,6 @@ def detect_full_data_preprocessing(
     train_set = set(train_t)
     min_test = min(test_t)
     max_train = max(train_t)
-    # Prefer perturbing test_idx rows outside train_idx so purge-gap boundary shifts stay clean.
     non_train = sorted(i for i in test_t if i not in train_set)
     if not non_train:
         non_train = sorted(
@@ -404,7 +596,6 @@ def detect_full_data_preprocessing(
             seed=seed,
         )
 
-    # Check training rows strictly before min_test when available to isolate non-causal leakage.
     target_train_rows = [i for i in train_t if i < min_test]
     if not target_train_rows:
         target_train_rows = list(train_t)
@@ -414,6 +605,7 @@ def detect_full_data_preprocessing(
     input_cols = tuple(c for c in pipeline.spec.feature_input_cols if c != pipeline.spec.target_col)
     if not input_cols:
         input_cols = (pipeline.spec.target_col,)
+    input_cache = _prepare_column_cache(raw, input_cols)
 
     max_diff = 0.0
     max_affected_frac = 0.0
@@ -429,9 +621,9 @@ def detect_full_data_preprocessing(
             chosen_rows = np.sort(non_train_arr[chosen_idx])
 
         shift_bias = float(step + 1) if step % 2 == 0 else -float(step + 1)
-        raw_pert = _perturb_rows(
+        raw_pert = _perturb_cached(
             raw,
-            input_cols,
+            input_cache,
             chosen_rows,
             rng,
             perturbation_scale,

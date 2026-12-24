@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -33,6 +34,12 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("bench/results"),
         help="Directory where runs.jsonl, summary.json, and bench_table.md are written.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, os.cpu_count() or 1),
+        help="Number of worker processes for benchmark evaluation.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path.cwd()
@@ -51,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
             repo_root=repo_root,
             thresholds_path=args.thresholds,
+            workers=args.workers,
         )
     except HeldOutLockError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

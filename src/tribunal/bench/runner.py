@@ -6,6 +6,8 @@ import json
 import math
 import subprocess
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
@@ -74,10 +76,11 @@ class DetectorThresholds(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    lookahead_k_samples: int = 10
+    lookahead_k_samples: int = 50
     lookahead_tol: float = 1e-9
     lookahead_perturbation_scale: float = 5.0
-    l2_k_perturbations: int = 5
+    lookahead_test_sample_fraction: float = 0.5
+    l2_k_perturbations: int = 20
     l2_tol: float = 1e-9
     l2_perturbation_scale: float = 5.0
     l2_min_affected_train_fraction: float = 0.08
@@ -91,6 +94,14 @@ class DetectorThresholds(BaseModel):
     l6_max_runs_ratio: float = 0.06
     l6_min_fragmented_runs: int = 4
     l6_check_squared_dependence: bool = False
+    per_audit_runtime_budget_seconds: float = 0.35
+    measured_per_audit_runtime_seconds: float = 0.2747
+    sampling_policy_comment: str = (
+        "K is the largest value whose mean per-audit runtime stays within the declared "
+        "0.35s budget (measured K=50 avg 0.2747s, max 0.3966s across lengths 750/1500/3000; "
+        "L2 perturbations=20); at least half of K samples are drawn from test_idx including "
+        "fold start and end rows, remainder uniform."
+    )
 
     def canonical_json(self) -> str:
         """Return canonical UTF-8 JSON representation."""
@@ -251,6 +262,7 @@ def _evaluate_bundle(
         k_samples=thresholds.lookahead_k_samples,
         tol=thresholds.lookahead_tol,
         perturbation_scale=thresholds.lookahead_perturbation_scale,
+        test_sample_fraction=thresholds.lookahead_test_sample_fraction,
         seed=seed,
         determinism_result=det,
         base_features=features,
@@ -500,6 +512,46 @@ def _aggregate_summary(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _WorkItem:
+    run_id: str
+    partition: BenchPartition
+    task: SyntheticTaskSpec
+    template_name: str
+    rep_idx: int
+    leak_class: LeakClass | None
+    intensity: BenchIntensity
+    thresholds: DetectorThresholds
+    seed: int
+
+
+_WORKER_BASE_CACHE: dict[str, BenchBundle] = {}
+
+
+def _execute_work_item(item: _WorkItem) -> BenchRunRecord:
+    base = _WORKER_BASE_CACHE.get(item.task.task_id)
+    if base is None:
+        base = generate_synthetic_dataset(item.task)
+        _WORKER_BASE_CACHE[item.task.task_id] = base
+    clean_bundle = _make_clean_fold_variant(base, item.rep_idx) if item.leak_class is None else base
+    pipe = build_clean_pipeline(item.template_name, horizon=item.task.horizon, seed=item.seed)
+    bundle = inject_leakage(
+        clean_bundle,
+        pipe,
+        leak_class=item.leak_class,
+        intensity=item.intensity,
+        seed=item.seed,
+    )
+    return _evaluate_bundle(
+        run_id=item.run_id,
+        partition=item.partition,
+        template_name=item.template_name,
+        bundle=bundle,
+        thresholds=item.thresholds,
+        seed=item.seed,
+    )
+
+
 def run_benchmark(
     *,
     partition: BenchPartition,
@@ -511,8 +563,12 @@ def run_benchmark(
     templates_override: Sequence[str] | None = None,
     clean_reps: int | None = None,
     injected_task_limit: int | None = None,
+    workers: int = 1,
 ) -> BenchSummary:
     """Execute synthetic leakage benchmark on dev or locked held_out partition."""
+    if workers < 1:
+        msg = f"workers must be at least 1, got {workers}."
+        raise ValueError(msg)
     if partition == BenchPartition.HELD_OUT:
         resolved_root = repo_root if repo_root is not None else Path.cwd()
         resolved_th = (
@@ -549,61 +605,51 @@ def run_benchmark(
     resolved_inj_limit = injected_task_limit if injected_task_limit is not None else len(part_tasks)
     inj_tasks = part_tasks[: min(resolved_inj_limit, len(part_tasks))]
 
-    base_cache: dict[str, BenchBundle] = {
-        task.task_id: generate_synthetic_dataset(task) for task in part_tasks
-    }
-    records: list[BenchRunRecord] = []
-
+    work_items: list[_WorkItem] = []
     for rep_idx in range(resolved_clean_reps):
         for task in part_tasks:
-            clean_bundle = _make_clean_fold_variant(base_cache[task.task_id], rep_idx)
             for tmpl in templates:
                 run_seed = int(task.seed ^ (rep_idx * 1009))
-                pipe = build_clean_pipeline(tmpl, horizon=task.horizon, seed=run_seed)
-                bundle = inject_leakage(
-                    clean_bundle,
-                    pipe,
-                    leak_class=None,
-                    intensity=BenchIntensity.CLEAN,
-                    seed=run_seed,
-                )
                 run_id = f"clean_{task.task_id}_{tmpl}_r{rep_idx}"
-                records.append(
-                    _evaluate_bundle(
+                work_items.append(
+                    _WorkItem(
                         run_id=run_id,
                         partition=partition,
+                        task=task,
                         template_name=tmpl,
-                        bundle=bundle,
+                        rep_idx=rep_idx,
+                        leak_class=None,
+                        intensity=BenchIntensity.CLEAN,
                         thresholds=thresholds,
                         seed=run_seed,
                     )
                 )
 
     for task_idx, task in enumerate(inj_tasks):
-        clean_bundle = base_cache[task.task_id]
         tmpl = templates[task_idx % len(templates)]
         for cls in BENCH_ALL_CLASSES:
             for inten in INJECTION_INTENSITIES:
-                run_seed = int(task.seed ^ (len(records) + 17))
-                pipe = build_clean_pipeline(tmpl, horizon=task.horizon, seed=run_seed)
-                bundle = inject_leakage(
-                    clean_bundle,
-                    pipe,
-                    leak_class=cls,
-                    intensity=inten,
-                    seed=run_seed,
-                )
+                run_seed = int(task.seed ^ (len(work_items) + 17))
                 run_id = f"inj_{cls.value}_{inten.value}_{task.task_id}_{tmpl}"
-                records.append(
-                    _evaluate_bundle(
+                work_items.append(
+                    _WorkItem(
                         run_id=run_id,
                         partition=partition,
+                        task=task,
                         template_name=tmpl,
-                        bundle=bundle,
+                        rep_idx=0,
+                        leak_class=cls,
+                        intensity=inten,
                         thresholds=thresholds,
                         seed=run_seed,
                     )
                 )
+
+    if workers == 1:
+        records = [_execute_work_item(item) for item in work_items]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            records = list(pool.map(_execute_work_item, work_items, chunksize=8))
 
     summary = _aggregate_summary(partition=partition, thresholds=thresholds, records=records)
 

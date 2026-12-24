@@ -45,9 +45,12 @@ def _init_temp_git_repo(tmp_path: Path, thresholds: DetectorThresholds) -> tuple
 
 
 def test_dev_benchmark_smoke_determinism_and_artifacts(tmp_path: Path) -> None:
-    """Dev subset produces deterministic runs.jsonl, summary.json, and bench_table.md."""
+    """Dev subset produces deterministic identical outputs across workers=1 and workers=2."""
     dev_tasks = [t for t in generate_task_grid() if t.partition == BenchPartition.DEV][:1]
     thresholds = DetectorThresholds()
+    assert thresholds.lookahead_k_samples == 50
+    assert thresholds.l2_k_perturbations == 20
+    assert "0.35s budget" in thresholds.sampling_policy_comment
     out_a = tmp_path / "out_a"
     out_b = tmp_path / "out_b"
 
@@ -59,6 +62,7 @@ def test_dev_benchmark_smoke_determinism_and_artifacts(tmp_path: Path) -> None:
         templates_override=("logistic", "lightgbm"),
         clean_reps=1,
         injected_task_limit=1,
+        workers=1,
     )
     summary_b = run_benchmark(
         partition=BenchPartition.DEV,
@@ -68,6 +72,7 @@ def test_dev_benchmark_smoke_determinism_and_artifacts(tmp_path: Path) -> None:
         templates_override=("logistic", "lightgbm"),
         clean_reps=1,
         injected_task_limit=1,
+        workers=2,
     )
 
     assert (out_a / "runs.jsonl").read_text(encoding="utf-8") == (out_b / "runs.jsonl").read_text(

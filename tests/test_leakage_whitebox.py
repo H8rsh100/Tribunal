@@ -283,3 +283,60 @@ def test_whitebox_edge_cases_and_mixed_dtypes() -> None:
     )
     assert res_no_non_train.status == LeakStatus.UNDETECTABLE
     assert res_no_non_train.reason_code == UndetectableReason.INSUFFICIENT_DATA
+
+
+def test_lookahead_sampling_includes_half_test_boundaries_and_preserves_nulls() -> None:
+    """Sampling draws >=50% from test_idx (start+end) plus uniform rest, preserving nulls."""
+    from sklearn.impute import SimpleImputer
+
+    rng = np.random.default_rng(777)
+    raw = _sample_df(160)
+    x0 = raw.get_column("x0").to_numpy().copy()
+    miss_mask = rng.random(160) < 0.08
+    x0_list: list[float | None] = [
+        None if m else float(v) for v, m in zip(x0, miss_mask, strict=True)
+    ]
+    raw_missing = raw.with_columns(pl.Series("x0", x0_list, dtype=pl.Float64))
+
+    class _ImputingCleanPipeline(_BaseLinearWhiteBox):
+        def __init__(self) -> None:
+            super().__init__(
+                spec=PipelineSpec(
+                    name="clean_imputer",
+                    target_col="target",
+                    feature_input_cols=("x0", "x1"),
+                    availability_lag=0,
+                    horizon=1,
+                    seed=11,
+                )
+            )
+
+        def build_features(self, raw_in: pl.DataFrame, train_idx: Sequence[int]) -> pl.DataFrame:
+            tr = list(train_idx)
+            x0_arr = raw_in.get_column("x0").to_numpy().reshape(-1, 1)
+            x1_arr = raw_in.get_column("x1").shift(1).fill_null(0.0).to_numpy().reshape(-1, 1)
+            arr = np.hstack([x0_arr, x1_arr])
+            imp = SimpleImputer(strategy="median")
+            scaler = StandardScaler()
+            tr_imp = imp.fit_transform(arr[tr])
+            scaler.fit(tr_imp)
+            out = scaler.transform(imp.transform(arr))
+            return pl.DataFrame({"f_x0": out[:, 0], "f_x1": out[:, 1]})
+
+    train_idx = tuple(range(0, 100))
+    test_idx = tuple(range(102, 160))
+    pipe = _ImputingCleanPipeline()
+    res_la = detect_lookahead(pipe, raw_missing, train_idx, test_idx, k_samples=12, seed=42)
+    assert res_la.status == LeakStatus.NOT_DETECTED
+    assert res_la.evidence["sampled_index_count"] == 12
+    assert isinstance(res_la.evidence["sampled_test_count"], int)
+    assert res_la.evidence["sampled_test_count"] >= 6
+    assert res_la.evidence["fold_start_sampled"] is True
+    assert res_la.evidence["fold_end_sampled"] is True
+    assert isinstance(res_la.evidence["sampled_uniform_count"], int)
+    assert res_la.evidence["sampled_uniform_count"] >= 1
+
+    res_l2 = detect_full_data_preprocessing(
+        pipe, raw_missing, train_idx, test_idx, k_perturbations=6, seed=42
+    )
+    assert res_l2.status == LeakStatus.NOT_DETECTED
