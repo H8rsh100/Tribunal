@@ -3,10 +3,13 @@
 This directory stores detector hyperparameter thresholds (`bench/thresholds.json`) and
 reproducible benchmark artifacts under `bench/results/`:
 
-- `runs.jsonl`: per-run deterministic detector outcomes.
-- `summary.json`: aggregated clean false-positive rates, per-class and per-intensity
+- `runs.jsonl`: per-run deterministic detector outcomes (generated locally by
+  `make bench-dev` and `make bench`; gitignored once over 500 KB, with its SHA-256
+  recorded as `runs_sha256` inside `summary.json`).
+- `summary.json`: aggregated directly from `runs.jsonl` (clean false-positive rates,
+  hard-negative subset FPR, informational stress-cell recall, per-class and per-intensity
   recall with Wilson 95% confidence intervals, pooled non-deterministic medium/high
-  recall, and the 9x8 cross-firing confusion matrix.
+  recall, and the 9x8 cross-firing confusion matrix).
 - `bench_table.md`: formatted report of the same metrics.
 
 ## Scope and Limitations
