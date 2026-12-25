@@ -12,7 +12,12 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from tribunal.bench.hard_cases import HARD_NEGATIVE_NAMES, build_hard_negative_bundle
+from tribunal.bench.hard_cases import (
+    HARD_NEGATIVE_NAMES,
+    HARD_POSITIVE_NAMES,
+    build_hard_negative_bundle,
+    build_hard_positive_bundle,
+)
 from tribunal.bench.injectors import inject_leakage
 from tribunal.bench.pipelines import CLEAN_TEMPLATE_NAMES, build_clean_pipeline
 from tribunal.bench.tasks import (
@@ -28,6 +33,7 @@ from tribunal.leakage import (
     LeakageOutcome,
     LeakClass,
     LeakStatus,
+    UndetectableReason,
     check_pipeline_determinism,
     detect_cross_split_duplicates,
     detect_full_data_preprocessing,
@@ -145,11 +151,13 @@ class BenchSummary(BaseModel):
     thresholds: DetectorThresholds
     clean_count: int
     hard_negative_count: int = 0
+    stress_count: int = 0
     injected_count: int
     deterministic_by_construction_classes: tuple[str, ...]
     clean_fpr_per_detector: dict[str, JsonValue]
     overall_clean_any_fpr: dict[str, JsonValue]
     hard_negative_fpr: dict[str, JsonValue] = Field(default_factory=dict)
+    stress_cells: dict[str, JsonValue] = Field(default_factory=dict)
     per_class_intensity: dict[str, JsonValue]
     pooled_non_deterministic_med_high: dict[str, JsonValue]
     confusion_matrix: dict[str, dict[str, int]]
@@ -334,8 +342,23 @@ def _evaluate_bundle(
 
     detected_sorted = tuple(c for c in BENCH_ALL_CLASSES if c in detected_set)
     injected_cls = bundle.injected_class
-    target_detected = injected_cls in detected_set if injected_cls is not None else False
-    clean_fp = bool(detected_set) if injected_cls is None else False
+    if case_kind == "stress":
+        if case_label == "P3":
+            target_detected = (
+                out_la.status == LeakStatus.UNDETECTABLE
+                and out_la.reason_code == UndetectableReason.NONDETERMINISTIC_PIPELINE
+                and out_l2.status == LeakStatus.UNDETECTABLE
+                and out_l2.reason_code == UndetectableReason.NONDETERMINISTIC_PIPELINE
+            )
+        else:
+            target_detected = bool(detected_set)
+        clean_fp = False
+    elif case_kind == "injected":
+        target_detected = injected_cls in detected_set if injected_cls is not None else False
+        clean_fp = False
+    else:
+        target_detected = False
+        clean_fp = bool(detected_set)
 
     outcomes_summary: dict[str, JsonValue] = {
         o.detector_id: {
@@ -386,6 +409,7 @@ def _render_markdown_table(summary: BenchSummary) -> str:
         f"- Thresholds SHA-256: `{summary.thresholds_hash}`",
         f"- Clean control runs (including hard negatives): `{summary.clean_count}`",
         f"- Hard-negative subset runs: `{summary.hard_negative_count}`",
+        f"- Hard-positive stress runs (informational): `{summary.stress_count}`",
         f"- Injected runs: `{summary.injected_count}`",
         f"- Deterministic classes: `{', '.join(summary.deterministic_by_construction_classes)}`",
         "",
@@ -431,6 +455,28 @@ def _render_markdown_table(summary: BenchSummary) -> str:
             f"| ANY (all N1-N6) | {hn_any['count']} / {hn_any['total']} | {hn_any['rate']:.4f} "
             f"| [{hn_any['ci_low']:.4f}, {hn_any['ci_high']:.4f}] |"
         )
+
+    lines.extend(
+        [
+            "",
+            "## Hard-Positive Stress Cells (Informational, Not Gated)",
+            "",
+            "| Stress Cell | TP / n | Recall | Wilson 95% CI | Outcome Notes |",
+            "|---|---:|---:|---:|---|",
+        ]
+    )
+    for p_name in HARD_POSITIVE_NAMES:
+        st_row = summary.stress_cells.get(p_name)
+        if isinstance(st_row, dict):
+            note = (
+                "UNDETECTABLE (NONDETERMINISTIC_PIPELINE)"
+                if p_name == "P3"
+                else f"detectors={st_row.get('detector_hits', {})}"
+            )
+            lines.append(
+                f"| {p_name} | {st_row['count']} / {st_row['total']} | {st_row['rate']:.4f} "
+                f"| [{st_row['ci_low']:.4f}, {st_row['ci_high']:.4f}] | {note} |"
+            )
 
     lines.extend(
         [
@@ -489,7 +535,21 @@ def _aggregate_summary(
 ) -> BenchSummary:
     clean_recs = [r for r in records if r.case_kind in ("clean_template", "hard_negative")]
     hn_recs = [r for r in records if r.case_kind == "hard_negative"]
+    stress_recs = [r for r in records if r.case_kind == "stress"]
     inj_recs = [r for r in records if r.case_kind == "injected"]
+
+    stress_cells: dict[str, JsonValue] = {}
+    for p_name in HARD_POSITIVE_NAMES:
+        subset = [r for r in stress_recs if r.case_label == p_name]
+        tp = sum(1 for r in subset if r.target_detected)
+        st_entry = _format_rate_entry(tp, len(subset))
+        det_hits: dict[str, JsonValue] = {
+            c.value: hit_count
+            for c in BENCH_ALL_CLASSES
+            if (hit_count := sum(1 for r in subset if c in r.detected_classes)) > 0
+        }
+        st_entry["detector_hits"] = det_hits
+        stress_cells[p_name] = st_entry
 
     clean_fpr: dict[str, JsonValue] = {}
     for cls in BENCH_ALL_CLASSES:
@@ -553,6 +613,7 @@ def _aggregate_summary(
         thresholds=thresholds,
         clean_count=len(clean_recs),
         hard_negative_count=len(hn_recs),
+        stress_count=len(stress_recs),
         injected_count=len(inj_recs),
         deterministic_by_construction_classes=tuple(
             c.value for c in DETERMINISTIC_BY_CONSTRUCTION_CLASSES
@@ -560,6 +621,7 @@ def _aggregate_summary(
         clean_fpr_per_detector=clean_fpr,
         overall_clean_any_fpr=overall_clean_any,
         hard_negative_fpr=hard_negative_fpr,
+        stress_cells=stress_cells,
         per_class_intensity=per_class_intensity,
         pooled_non_deterministic_med_high=pooled_summary,
         confusion_matrix=confusion,
@@ -591,6 +653,8 @@ def _execute_work_item(item: _WorkItem) -> BenchRunRecord:
         _WORKER_BASE_CACHE[item.task.task_id] = base
     if item.case_kind == "hard_negative" and item.case_label is not None:
         bundle = build_hard_negative_bundle(base, item.case_label, seed=item.seed)
+    elif item.case_kind == "stress" and item.case_label is not None:
+        bundle = build_hard_positive_bundle(base, item.case_label, seed=item.seed)
     else:
         clean_bundle = (
             _make_clean_fold_variant(base, item.rep_idx) if item.leak_class is None else base
@@ -627,6 +691,7 @@ def run_benchmark(
     clean_reps: int | None = None,
     injected_task_limit: int | None = None,
     hard_negative_task_limit: int | None = None,
+    stress_task_limit: int | None = None,
     workers: int = 1,
 ) -> BenchSummary:
     """Execute synthetic leakage benchmark on dev or locked held_out partition."""
@@ -672,6 +737,8 @@ def run_benchmark(
         hard_negative_task_limit if hard_negative_task_limit is not None else len(part_tasks)
     )
     hn_tasks = part_tasks[: min(resolved_hn_limit, len(part_tasks))]
+    resolved_st_limit = stress_task_limit if stress_task_limit is not None else len(part_tasks)
+    st_tasks = part_tasks[: min(resolved_st_limit, len(part_tasks))]
 
     work_items: list[_WorkItem] = []
     for rep_idx in range(resolved_clean_reps):
@@ -707,6 +774,26 @@ def run_benchmark(
                     template_name=hn_name,
                     case_kind="hard_negative",
                     case_label=hn_name,
+                    rep_idx=0,
+                    leak_class=None,
+                    intensity=BenchIntensity.CLEAN,
+                    thresholds=thresholds,
+                    seed=run_seed,
+                )
+            )
+
+    for task in st_tasks:
+        for st_idx, st_name in enumerate(HARD_POSITIVE_NAMES):
+            run_seed = int(task.seed ^ ((st_idx + 1) * 5003))
+            run_id = f"stress_{st_name}_{task.task_id}"
+            work_items.append(
+                _WorkItem(
+                    run_id=run_id,
+                    partition=partition,
+                    task=task,
+                    template_name=st_name,
+                    case_kind="stress",
+                    case_label=st_name,
                     rep_idx=0,
                     leak_class=None,
                     intensity=BenchIntensity.CLEAN,

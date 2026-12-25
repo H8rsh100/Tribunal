@@ -89,8 +89,10 @@ def test_dev_benchmark_smoke_determinism_and_artifacts(tmp_path: Path) -> None:
     assert parsed["partition"] == "dev"
     assert parsed["clean_count"] == 8
     assert parsed["hard_negative_count"] == 6
+    assert parsed["stress_count"] == 5
     assert parsed["injected_count"] == 24
     assert "N1" in parsed["hard_negative_fpr"]["by_case"]
+    assert set(parsed["stress_cells"]) == {"P1", "P2", "P3", "P4", "P5"}
     assert parsed["deterministic_by_construction_classes"] == ["L3", "L5", "L7"]
     assert "L1" in summary_a.confusion_matrix
     assert summary_a.confusion_matrix == summary_b.confusion_matrix

@@ -2,8 +2,11 @@
 
 from tribunal.bench.hard_cases import (
     HARD_NEGATIVE_NAMES,
+    HARD_POSITIVE_NAMES,
     build_hard_negative_bundle,
     build_hard_negative_pipeline,
+    build_hard_positive_bundle,
+    build_hard_positive_pipeline,
 )
 from tribunal.bench.injectors import inject_leakage
 from tribunal.bench.pipelines import CLEAN_TEMPLATE_NAMES, build_clean_pipeline
@@ -33,6 +36,7 @@ __all__: list[str] = [
     "CLEAN_TEMPLATE_NAMES",
     "DETERMINISTIC_BY_CONSTRUCTION_CLASSES",
     "HARD_NEGATIVE_NAMES",
+    "HARD_POSITIVE_NAMES",
     "INJECTION_INTENSITIES",
     "BenchBundle",
     "BenchIntensity",
@@ -46,6 +50,8 @@ __all__: list[str] = [
     "build_clean_pipeline",
     "build_hard_negative_bundle",
     "build_hard_negative_pipeline",
+    "build_hard_positive_bundle",
+    "build_hard_positive_pipeline",
     "generate_synthetic_dataset",
     "generate_task_grid",
     "inject_leakage",
