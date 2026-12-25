@@ -271,7 +271,7 @@ def detect_cross_split_duplicates(
             continue
 
         dim_norm = float(np.sqrt(float(z_tr.shape[1])))
-        nn_in = NearestNeighbors(n_neighbors=2, metric="euclidean")
+        nn_in = NearestNeighbors(n_neighbors=2, metric="euclidean", algorithm="brute")
         nn_in.fit(unique_z_tr)
         d_in_all, _ = nn_in.kneighbors(unique_z_tr)
         d_in = d_in_all[:, 1] / dim_norm
@@ -281,7 +281,7 @@ def detect_cross_split_duplicates(
         evaluated_folds += 1
         ref_dist = float(np.quantile(pos_d_in, nn_quantile)) * distance_scale
 
-        nn_cross = NearestNeighbors(n_neighbors=1, metric="euclidean")
+        nn_cross = NearestNeighbors(n_neighbors=1, metric="euclidean", algorithm="brute")
         nn_cross.fit(z_tr)
         d_cross_all, _ = nn_cross.kneighbors(z_te)
         d_cross = d_cross_all[:, 0] / dim_norm

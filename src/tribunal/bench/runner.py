@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import subprocess
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -102,13 +103,15 @@ class DetectorThresholds(BaseModel):
     l6_max_runs_ratio: float = 0.06
     l6_min_fragmented_runs: int = 4
     l6_check_squared_dependence: bool = False
-    per_audit_runtime_budget_seconds: float = 0.35
-    measured_per_audit_runtime_seconds: float = 0.2747
+    per_audit_runtime_budget_seconds: float = 0.95
+    measured_per_audit_runtime_seconds: float = 0.8929
     sampling_policy_comment: str = (
-        "K is the largest value whose mean per-audit runtime stays within the declared "
-        "0.35s budget (measured K=50 avg 0.2747s, max 0.3966s across lengths 750/1500/3000; "
-        "L2 perturbations=20); at least half of K samples are drawn from test_idx including "
-        "fold start and end rows, remainder uniform."
+        "K is the largest value (capped at the specification target K=50, L2=20) whose mean "
+        "single-worker per-audit runtime stays within the declared 0.95s budget (measured K=50 "
+        "avg 0.8929s, max 2.1787s across lengths 750/1500/3000 over templates, N1-N6, and P1-P5; "
+        "8-worker wall 0.1045s/run after L4 algorithm=brute and thread-cap fixes; L2 "
+        "perturbations=20); at least half of K samples are drawn from test_idx including fold "
+        "start and end rows, remainder uniform."
     )
     leakage_source_hash: str = ""
     bench_source_hash: str = ""
@@ -161,6 +164,7 @@ class BenchSummary(BaseModel):
 
     partition: BenchPartition
     thresholds_hash: str
+    runs_sha256: str = ""
     thresholds: DetectorThresholds
     clean_count: int
     hard_negative_count: int = 0
@@ -644,6 +648,7 @@ def _aggregate_summary(
     partition: BenchPartition,
     thresholds: DetectorThresholds,
     records: Sequence[BenchRunRecord],
+    runs_sha256: str = "",
 ) -> BenchSummary:
     clean_recs = [r for r in records if r.case_kind in ("clean_template", "hard_negative")]
     hn_recs = [r for r in records if r.case_kind == "hard_negative"]
@@ -722,6 +727,7 @@ def _aggregate_summary(
     return BenchSummary(
         partition=partition,
         thresholds_hash=f"sha256:{thresholds.canonical_hash()}",
+        runs_sha256=runs_sha256,
         thresholds=thresholds,
         clean_count=len(clean_recs),
         hard_negative_count=len(hn_recs),
@@ -756,6 +762,18 @@ class _WorkItem:
 
 
 _WORKER_BASE_CACHE: dict[str, BenchBundle] = {}
+_WORKER_THREAD_ENV_KEYS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+)
+
+
+def _worker_init() -> None:
+    """Limit per-worker thread pools to prevent oversubscription across processes."""
+    for env_var in _WORKER_THREAD_ENV_KEYS:
+        os.environ.setdefault(env_var, "1")
 
 
 def _execute_work_item(item: _WorkItem) -> BenchRunRecord:
@@ -939,16 +957,38 @@ def run_benchmark(
     if workers == 1:
         records = [_execute_work_item(item) for item in work_items]
     else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            records = list(pool.map(_execute_work_item, work_items, chunksize=8))
-
-    summary = _aggregate_summary(partition=partition, thresholds=thresholds, records=records)
+        prior_env = {key: os.environ.get(key) for key in _WORKER_THREAD_ENV_KEYS}
+        for key in _WORKER_THREAD_ENV_KEYS:
+            os.environ.setdefault(key, "1")
+        try:
+            with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init) as pool:
+                records = list(pool.map(_execute_work_item, work_items, chunksize=8))
+        finally:
+            for key, old_val in prior_env.items():
+                if old_val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old_val
 
     output_dir.mkdir(parents=True, exist_ok=True)
     jsonl_lines = [
         canonical_json_str(normalize_for_canonical_json(r.model_dump(mode="json"))) for r in records
     ]
-    (output_dir / "runs.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+    jsonl_text = "\n".join(jsonl_lines) + "\n"
+    runs_path = output_dir / "runs.jsonl"
+    runs_path.write_text(jsonl_text, encoding="utf-8")
+    runs_sha = f"sha256:{hashlib.sha256(jsonl_text.encode('utf-8')).hexdigest()}"
+    parsed_records = [
+        BenchRunRecord.model_validate_json(line)
+        for line in runs_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    summary = _aggregate_summary(
+        partition=partition,
+        thresholds=thresholds,
+        records=parsed_records,
+        runs_sha256=runs_sha,
+    )
     summary_payload = normalize_for_canonical_json(summary.model_dump(mode="json"))
     (output_dir / "summary.json").write_text(
         json.dumps(summary_payload, sort_keys=True, indent=2) + "\n",

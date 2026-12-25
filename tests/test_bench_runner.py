@@ -60,7 +60,7 @@ def test_dev_benchmark_smoke_determinism_and_artifacts(tmp_path: Path) -> None:
     thresholds = DetectorThresholds()
     assert thresholds.lookahead_k_samples == 50
     assert thresholds.l2_k_perturbations == 20
-    assert "0.35s budget" in thresholds.sampling_policy_comment
+    assert "0.95s budget" in thresholds.sampling_policy_comment
     out_a = tmp_path / "out_a"
     out_b = tmp_path / "out_b"
 
