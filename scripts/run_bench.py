@@ -40,6 +40,11 @@ def main(argv: list[str] | None = None) -> int:
         default=min(8, os.cpu_count() or 1),
         help="Number of worker processes for benchmark evaluation.",
     )
+    parser.add_argument(
+        "--write-thresholds",
+        action="store_true",
+        help="Write updated dev thresholds with live source-tree hashes (dev partition only).",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path.cwd()
@@ -49,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.thresholds.is_file()
         else DetectorThresholds()
     )
+    if partition == BenchPartition.DEV:
+        thresholds = thresholds.with_source_hashes(repo_root)
+        if args.write_thresholds:
+            args.thresholds.write_text(thresholds.canonical_json() + "\n", encoding="utf-8")
 
     t0 = time.perf_counter()
     try:

@@ -12,6 +12,7 @@ from tribunal.bench import (
     BenchPartition,
     DetectorThresholds,
     HeldOutLockError,
+    compute_source_tree_hashes,
     generate_task_grid,
     run_benchmark,
     verify_held_out_freeze,
@@ -36,10 +37,19 @@ def _init_temp_git_repo(tmp_path: Path, thresholds: DetectorThresholds) -> tuple
     _run_git(repo, "init")
     _run_git(repo, "config", "user.email", "test@example.com")
     _run_git(repo, "config", "user.name", "Test User")
+    (repo / "src" / "tribunal" / "leakage").mkdir(parents=True)
+    (repo / "src" / "tribunal" / "bench").mkdir(parents=True)
+    (repo / "src" / "tribunal" / "leakage" / "__init__.py").write_text(
+        '"""Leakage stub."""\n', encoding="utf-8"
+    )
+    (repo / "src" / "tribunal" / "bench" / "__init__.py").write_text(
+        '"""Bench stub."""\n', encoding="utf-8"
+    )
+    updated = thresholds.with_source_hashes(repo)
     (repo / "bench").mkdir()
     th_path = repo / "bench" / "thresholds.json"
-    th_path.write_text(thresholds.canonical_json() + "\n", encoding="utf-8")
-    _run_git(repo, "add", "bench/thresholds.json")
+    th_path.write_text(updated.canonical_json() + "\n", encoding="utf-8")
+    _run_git(repo, "add", "bench/thresholds.json", "src/tribunal/leakage", "src/tribunal/bench")
     _run_git(repo, "commit", "-m", "chore: initial dev thresholds")
     return repo, th_path
 
@@ -113,38 +123,54 @@ def test_dev_benchmark_smoke_determinism_and_artifacts(tmp_path: Path) -> None:
 
 
 def test_held_out_freeze_lock_enforcement(tmp_path: Path) -> None:
-    """Held-out runner refuses without tag, with dirty tree, or with modified thresholds."""
-    thresholds = DetectorThresholds()
-    repo, th_path = _init_temp_git_repo(tmp_path, thresholds)
+    """Held-out runner refuses without tag, with dirty tree, or with source/threshold drift."""
+    base_thresholds = DetectorThresholds()
+    repo, th_path = _init_temp_git_repo(tmp_path, base_thresholds)
+    expected_thresholds = DetectorThresholds.model_validate_json(
+        th_path.read_text(encoding="utf-8")
+    )
+    assert expected_thresholds.leakage_source_hash.startswith("sha256:")
+    assert expected_thresholds.bench_source_hash.startswith("sha256:")
 
     # 1. Missing tag -> refused
     with pytest.raises(HeldOutLockError, match="bench-thresholds-frozen"):
         verify_held_out_freeze(repo_root=repo, thresholds_path=th_path)
 
-    # Tag the commit -> succeeds when clean & hash matches
+    # Tag the commit -> succeeds when clean & source/thresholds hashes match
     _run_git(repo, "tag", "-a", "bench-thresholds-frozen", "-m", "Freeze")
     loaded = verify_held_out_freeze(repo_root=repo, thresholds_path=th_path)
-    assert loaded == thresholds
+    assert loaded == expected_thresholds
 
-    # 2. Modifying thresholds.json on disk -> fails hash match & clean-tree check
-    th_path.write_text(
-        DetectorThresholds(lookahead_k_samples=4).canonical_json() + "\n",
-        encoding="utf-8",
-    )
+    # 2. Modifying src/tribunal/leakage after freeze -> fails even if committed!
+    leak_file = repo / "src" / "tribunal" / "leakage" / "__init__.py"
+    leak_file.write_text('"""Tampered leakage."""\n', encoding="utf-8")
     with pytest.raises(HeldOutLockError):
         verify_held_out_freeze(repo_root=repo, thresholds_path=th_path)
-
-    # Commit modified thresholds (still without moving tag) -> hash mismatch vs frozen tag
-    _run_git(repo, "add", "bench/thresholds.json")
-    _run_git(repo, "commit", "-m", "chore: tamper after freeze")
-    with pytest.raises(HeldOutLockError, match="hash"):
+    _run_git(repo, "add", "src/tribunal/leakage/__init__.py")
+    _run_git(repo, "commit", "-m", "chore: modify leakage after freeze")
+    with pytest.raises(HeldOutLockError, match="source hash mismatch"):
         verify_held_out_freeze(repo_root=repo, thresholds_path=th_path)
 
-    # 3. Calling run_benchmark(HELD_OUT) directly also enforces the lock
+    # Revert back to frozen commit, then check missing source hashes refusal.
+    _run_git(repo, "reset", "--hard", "bench-thresholds-frozen")
+    th_path.write_text(base_thresholds.canonical_json() + "\n", encoding="utf-8")
+    _run_git(repo, "add", "bench/thresholds.json")
+    _run_git(repo, "commit", "-m", "chore: drop source hashes")
+    _run_git(repo, "tag", "-f", "bench-thresholds-frozen", "-m", "Bad freeze")
+    with pytest.raises(HeldOutLockError, match="source hashes"):
+        verify_held_out_freeze(repo_root=repo, thresholds_path=th_path)
+
+    # 3. Line-ending normalization invariance (\r\n vs \n) for tree hashes.
+    hashes_lf = compute_source_tree_hashes(repo)
+    leak_file.write_bytes(b'"""Leakage stub."""\r\n')
+    hashes_crlf = compute_source_tree_hashes(repo)
+    assert hashes_lf == hashes_crlf
+
+    # 4. Calling run_benchmark(HELD_OUT) directly also enforces the lock
     with pytest.raises(HeldOutLockError):
         run_benchmark(
             partition=BenchPartition.HELD_OUT,
-            thresholds=thresholds,
+            thresholds=expected_thresholds,
             output_dir=tmp_path / "held_out",
             repo_root=repo,
             thresholds_path=th_path,

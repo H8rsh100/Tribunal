@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import subprocess
@@ -109,6 +110,18 @@ class DetectorThresholds(BaseModel):
         "L2 perturbations=20); at least half of K samples are drawn from test_idx including "
         "fold start and end rows, remainder uniform."
     )
+    leakage_source_hash: str = ""
+    bench_source_hash: str = ""
+
+    def with_source_hashes(self, repo_root: Path) -> DetectorThresholds:
+        """Return copy carrying canonical SHA-256 hashes of leakage and bench source trees."""
+        hashes = compute_source_tree_hashes(repo_root)
+        return self.model_copy(
+            update={
+                "leakage_source_hash": hashes["src/tribunal/leakage"],
+                "bench_source_hash": hashes["src/tribunal/bench"],
+            }
+        )
 
     def canonical_json(self) -> str:
         """Return canonical UTF-8 JSON representation."""
@@ -173,13 +186,90 @@ def _git_cmd(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _normalize_bytes_sha256(raw_bytes: bytes) -> str:
+    return hashlib.sha256(raw_bytes.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _is_source_member(rel_posix: str) -> bool:
+    parts = rel_posix.split("/")
+    if "__pycache__" in parts or rel_posix.endswith((".pyc", ".pyo")):
+        return False
+    return rel_posix.endswith(".py") or rel_posix.endswith("/py.typed") or rel_posix == "py.typed"
+
+
+def compute_tree_hash(tree_root: Path) -> str:
+    """Compute canonical line-ending-normalized SHA-256 digest over a Python package directory."""
+    if not tree_root.is_dir():
+        msg = f"Source tree directory not found: {tree_root}."
+        raise FileNotFoundError(msg)
+    entries: list[dict[str, JsonValue]] = []
+    files = sorted(
+        (p for p in tree_root.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(tree_root).as_posix(),
+    )
+    for path in files:
+        rel_posix = path.relative_to(tree_root).as_posix()
+        if not _is_source_member(rel_posix):
+            continue
+        entries.append(
+            {
+                "path": rel_posix,
+                "sha256": _normalize_bytes_sha256(path.read_bytes()),
+            }
+        )
+    return f"sha256:{sha256_canonical({'files': entries})}"
+
+
+def compute_source_tree_hashes(repo_root: Path) -> dict[str, str]:
+    """Compute canonical source tree hashes for src/tribunal/leakage and src/tribunal/bench."""
+    return {
+        "src/tribunal/leakage": compute_tree_hash(repo_root / "src" / "tribunal" / "leakage"),
+        "src/tribunal/bench": compute_tree_hash(repo_root / "src" / "tribunal" / "bench"),
+    }
+
+
+def _compute_git_tag_tree_hash(repo_root: Path, tag_name: str, tree_rel: str) -> str:
+    ls_res = _git_cmd(repo_root, "ls-tree", "-r", "-z", tag_name, "--", tree_rel)
+    if ls_res.returncode != 0:
+        msg = f"Refusing held-out benchmark: failed to list {tree_rel!r} at tag {tag_name!r}."
+        raise HeldOutLockError(msg)
+    entries: list[dict[str, JsonValue]] = []
+    raw_items: list[tuple[str, str]] = []
+    for rec in ls_res.stdout.split("\x00"):
+        if not rec:
+            continue
+        meta, full_path = rec.split("\t", 1)
+        rel_posix = Path(full_path).relative_to(tree_rel).as_posix()
+        if not _is_source_member(rel_posix):
+            continue
+        oid = meta.split()[2]
+        raw_items.append((rel_posix, oid))
+    for rel_posix, oid in sorted(raw_items, key=lambda pair: pair[0]):
+        blob_proc = subprocess.run(
+            ["git", "cat-file", "blob", oid],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+        if blob_proc.returncode != 0:
+            msg = f"Failed to read git blob {oid} for {rel_posix!r} at tag {tag_name!r}."
+            raise HeldOutLockError(msg)
+        entries.append(
+            {
+                "path": rel_posix,
+                "sha256": _normalize_bytes_sha256(blob_proc.stdout),
+            }
+        )
+    return f"sha256:{sha256_canonical({'files': entries})}"
+
+
 def verify_held_out_freeze(
     *,
     repo_root: Path,
     thresholds_path: Path,
     tag_name: str = "bench-thresholds-frozen",
 ) -> DetectorThresholds:
-    """Enforce freeze tag existence, clean working tree, and thresholds hash parity."""
+    """Enforce freeze tag existence, clean working tree, thresholds parity, and source hashes."""
     if not thresholds_path.is_file():
         msg = f"Thresholds file not found: {thresholds_path}."
         raise HeldOutLockError(msg)
@@ -217,6 +307,28 @@ def verify_held_out_freeze(
     if frozen_thresholds.canonical_hash() != disk_thresholds.canonical_hash():
         msg = (
             "Refusing held-out benchmark: thresholds.json hash does not match frozen tag "
+            f"{tag_name!r}."
+        )
+        raise HeldOutLockError(msg)
+
+    if not frozen_thresholds.leakage_source_hash or not frozen_thresholds.bench_source_hash:
+        msg = (
+            "Refusing held-out benchmark: thresholds.json must record leakage and bench "
+            "source hashes at freeze."
+        )
+        raise HeldOutLockError(msg)
+
+    live_hashes = compute_source_tree_hashes(repo_root)
+    tag_leak_hash = _compute_git_tag_tree_hash(repo_root, tag_name, "src/tribunal/leakage")
+    tag_bench_hash = _compute_git_tag_tree_hash(repo_root, tag_name, "src/tribunal/bench")
+    if (
+        live_hashes["src/tribunal/leakage"] != frozen_thresholds.leakage_source_hash
+        or tag_leak_hash != frozen_thresholds.leakage_source_hash
+        or live_hashes["src/tribunal/bench"] != frozen_thresholds.bench_source_hash
+        or tag_bench_hash != frozen_thresholds.bench_source_hash
+    ):
+        msg = (
+            "Refusing held-out benchmark: leakage or bench source hash mismatch against frozen tag "
             f"{tag_name!r}."
         )
         raise HeldOutLockError(msg)

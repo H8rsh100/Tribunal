@@ -22,7 +22,7 @@ test-all:
 	$(UV) run pytest --cov=tribunal --cov-report=term-missing
 
 bench-dev:
-	$(UV) run --no-sync python scripts/run_bench.py --partition dev --thresholds bench/thresholds.json --output-dir bench/results/dev
+	$(UV) run --no-sync python scripts/run_bench.py --partition dev --thresholds bench/thresholds.json --output-dir bench/results/dev --write-thresholds
 
 bench:
 	$(UV) run --no-sync python scripts/run_bench.py --partition held_out --thresholds bench/thresholds.json --output-dir bench/results

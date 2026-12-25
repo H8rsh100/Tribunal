@@ -18,6 +18,8 @@ from tribunal.bench.runner import (
     BenchSummary,
     DetectorThresholds,
     HeldOutLockError,
+    compute_source_tree_hashes,
+    compute_tree_hash,
     run_benchmark,
     verify_held_out_freeze,
 )
@@ -52,6 +54,8 @@ __all__: list[str] = [
     "build_hard_negative_pipeline",
     "build_hard_positive_bundle",
     "build_hard_positive_pipeline",
+    "compute_source_tree_hashes",
+    "compute_tree_hash",
     "generate_synthetic_dataset",
     "generate_task_grid",
     "inject_leakage",
