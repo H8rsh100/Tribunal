@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import subprocess
 from collections.abc import Sequence
@@ -961,7 +962,12 @@ def run_benchmark(
         for key in _WORKER_THREAD_ENV_KEYS:
             os.environ.setdefault(key, "1")
         try:
-            with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init) as pool:
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=mp_ctx,
+                initializer=_worker_init,
+            ) as pool:
                 records = list(pool.map(_execute_work_item, work_items, chunksize=8))
         finally:
             for key, old_val in prior_env.items():
