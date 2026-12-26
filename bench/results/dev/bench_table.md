@@ -2,7 +2,7 @@
 
 Synthetic tasks and injectors only. Real-code precision is measured in Phase 6.
 
-- Thresholds SHA-256: `sha256:e4923cce66d7c18095160919da76c03d918862f7d7e68b6994ce24927b71ae08`
+- Thresholds SHA-256: `sha256:0d0b4c2555cff5a6913e39f2a712889bed270d6958ac697c5d03adee5aea1477`
 - Clean control runs (including hard negatives): `970`
 - Hard-negative subset runs: `582`
 - Hard-positive stress runs (informational): `485`

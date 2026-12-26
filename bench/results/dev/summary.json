@@ -565,7 +565,7 @@
   },
   "stress_count": 485,
   "thresholds": {
-    "bench_source_hash": "sha256:d0c87f58b9c9c51496f18ac934f4d8519df459f3a496b50759bea3c9e9cec417",
+    "bench_source_hash": "sha256:ff3b3dc7a432274ea5fdad19cc34e11c5e1b5ddea5211ee871730799466409e3",
     "l2_k_perturbations": 20,
     "l2_min_affected_train_fraction": 0.08,
     "l2_perturbation_scale": 5.0,
@@ -589,5 +589,5 @@
     "per_audit_runtime_budget_seconds": 0.95,
     "sampling_policy_comment": "K is the largest value (capped at the specification target K=50, L2=20) whose mean single-worker per-audit runtime stays within the declared 0.95s budget (measured K=50 avg 0.8929s, max 2.1787s across lengths 750/1500/3000 over templates, N1-N6, and P1-P5; 8-worker wall 0.1045s/run after L4 algorithm=brute and thread-cap fixes; L2 perturbations=20); at least half of K samples are drawn from test_idx including fold start and end rows, remainder uniform."
   },
-  "thresholds_hash": "sha256:e4923cce66d7c18095160919da76c03d918862f7d7e68b6994ce24927b71ae08"
+  "thresholds_hash": "sha256:0d0b4c2555cff5a6913e39f2a712889bed270d6958ac697c5d03adee5aea1477"
 }
